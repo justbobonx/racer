@@ -158,7 +158,7 @@ function resetTrack(generatorId, options) {
   preAngleInnerPoints = dbg.preAngleInnerPoints || [];
   preRoundInnerPoints = dbg.preRoundInnerPoints || [];
 
-  bushes = (currentTrack.bushes || []).map(b => new Tree(b.x, b.y, b.size, b.rotation, b.type, b.seed));
+  bushes = (currentTrack.bushes || []).map(b => Object.assign(new Tree(b.x, b.y, b.size, b.rotation, b.type, b.seed), { centerIdx: b.centerIdx }));
 
   bakeTrackMesh();
   gameState = 'stopped';
@@ -466,7 +466,7 @@ function drawLaneLines() {
 // Each road pixel gets its own bell-curve offset in HSL lightness and
 // saturation around ROAD_COLOR. Hue never changes. Spreads are one standard
 // deviation on the 0..1 HSL scale, so most pixels stay close to the base.
-const ROAD_COLOR = '#30333c';
+const ROAD_COLOR = '#3c404b';
 const ROAD_NOISE_L_SPREAD = 0.01;  // lightness spread
 const ROAD_NOISE_S_SPREAD = 0.01;  // saturation spread
 const ROAD_NOISE_CLAMP = 5;        // limit offsets to this many spreads
@@ -506,6 +506,309 @@ const GRASS_GRAIN_L_SPREAD = 0.01;
 const GRASS_GRAIN_S_SPREAD = 0.01;
 const GRASS_CLAMP = 5;              // limit offsets to this many spreads
 const GRASS_EDGE = 1;               // blob edge softness, in world units (about 1 pixel)
+
+
+// ---------------------------------------------------------------------------
+// Cutout world: solid walls, raised trees/bushes, ground shadows, chunked meshes
+// ---------------------------------------------------------------------------
+const WALL_THICKNESS = 10;         // wall cutout thickness, away from the road
+const WALL_HEIGHT = 3;             // wall cutout height
+const WALL_OUTLINE_COLOR = '#aa9977';
+const WALL_FILL_SHADE = 0.62;      // fill brightness vs outline color
+const WALL_LINE_WIDTH = 2;         // outline width on the two long sides
+const WALL_MITER_LIMIT = 3;        // max miter length, multiples of thickness
+const TREE_HEIGHT = 8;
+const BUSH_HEIGHT = 2.5;
+const CHUNK_LENGTH = 500;          // target chunk length along the centerline, world units
+
+let worldChunks = [];
+
+function _cwShadowColors(fill, core, rim) {
+  const c = VecGL.parseColor(fill);
+  core[0] = c[0] * SHADOW_TINT; core[1] = c[1] * SHADOW_TINT; core[2] = c[2] * SHADOW_TINT; core[3] = SHADOW_ALPHA;
+  rim[0] = core[0]; rim[1] = core[1]; rim[2] = core[2]; rim[3] = SHADOW_ALPHA * SHADOW_RIM_ALPHA;
+}
+const _cwCore = [0, 0, 0, 1], _cwRim = [0, 0, 0, 1];
+
+// Ring without duplicated closing point
+function _cwRing(points) {
+  const n = points.length;
+  const closed = n > 2 && Math.hypot(points[0].x - points[n - 1].x, points[0].y - points[n - 1].y) < 1e-6;
+  return { pts: closed ? points.slice(0, n - 1) : points.slice(), closed };
+}
+
+// Offset polyline by dist on the side given by sideSign (+1 = left normal).
+// Miter joins, clamped. Returns array of {x, y}.
+function _cwOffset(pts, closed, dist, sideSign) {
+  const n = pts.length;
+  const out = new Array(n);
+  const segN = (i) => {
+    const a = pts[i], b = pts[(i + 1) % n];
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const l = Math.hypot(dx, dy) || 1;
+    return { x: sideSign * -dy / l, y: sideSign * dx / l };
+  };
+  const segCount = closed ? n : n - 1;
+  for (let i = 0; i < n; i++) {
+    let n0, n1;
+    if (closed) {
+      n0 = segN((i - 1 + n) % n);
+      n1 = segN(i);
+    } else {
+      n1 = segN(Math.min(i, segCount - 1));
+      n0 = i === 0 ? n1 : segN(i - 1);
+    }
+    let mx = n0.x + n1.x, my = n0.y + n1.y;
+    const ml = Math.hypot(mx, my);
+    let ox, oy;
+    if (ml < 1e-6) { ox = n1.x * dist; oy = n1.y * dist; }
+    else {
+      mx /= ml; my /= ml;
+      const dot = Math.max(1 / WALL_MITER_LIMIT, mx * n1.x + my * n1.y);
+      ox = mx * dist / dot; oy = my * dist / dot;
+    }
+    out[i] = { x: pts[i].x + ox, y: pts[i].y + oy };
+  }
+  return out;
+}
+
+function _cwArea(pts) {
+  let a = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i], q = pts[(i + 1) % pts.length];
+    a += p.x * q.y - q.x * p.y;
+  }
+  return a / 2;
+}
+
+// Convex hull (monotone chain), returns CCW-ish polygon
+function _cwHull(pts) {
+  const p = pts.slice().sort((a, b) => a.x - b.x || a.y - b.y);
+  if (p.length < 3) return p;
+  const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lower = [];
+  for (const q of p) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], q) <= 0) lower.pop();
+    lower.push(q);
+  }
+  const upper = [];
+  for (let i = p.length - 1; i >= 0; i--) {
+    const q = p[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], q) <= 0) upper.pop();
+    upper.push(q);
+  }
+  lower.pop(); upper.pop();
+  return lower.concat(upper);
+}
+
+function _cwBoundsAdd(b, x, y) {
+  if (x < b.minX) b.minX = x;
+  if (y < b.minY) b.minY = y;
+  if (x > b.maxX) b.maxX = x;
+  if (y > b.maxY) b.maxY = y;
+}
+
+function disposeWorldChunks() {
+  for (const c of worldChunks) {
+    for (const k of ['wallShadowCore', 'wallShadowRim', 'wall', 'lowShadowCore', 'lowShadowRim', 'low', 'treeShadowCore', 'treeShadowRim', 'tree']) {
+      if (c[k]) { c[k].dispose(); c[k] = null; }
+    }
+  }
+  worldChunks = [];
+}
+
+// Builds chunked static meshes for walls, trees and bushes. Call after bakeTrackMesh.
+function buildWorldChunks() {
+  disposeWorldChunks();
+  if (!centerPoints || centerPoints.length < 3) return;
+  const isLoop = !!(currentTrack && currentTrack.isLoop);
+  const cn = centerPoints.length - 1;
+  const cum = new Float64Array(cn + 1);
+  for (let i = 0; i < cn; i++) cum[i + 1] = cum[i] + Math.hypot(centerPoints[i + 1].x - centerPoints[i].x, centerPoints[i + 1].y - centerPoints[i].y);
+  const total = cum[cn];
+  const chunkCount = Math.max(1, Math.round(total / CHUNK_LENGTH));
+  const chunkLen = total / chunkCount;
+  const chunkOfCenter = (ci) => {
+    if (ci === undefined || ci < 0) ci = 0;
+    if (ci >= cn) ci = cn - 1;
+    return Math.min(chunkCount - 1, Math.floor(cum[ci] / chunkLen));
+  };
+  for (let i = 0; i < chunkCount; i++) {
+    worldChunks.push({
+      minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity,
+      walls: [], lows: [], trees: []
+    });
+  }
+
+  // Walls: road-side edge stays on the wall line, thickness extends away from the road
+  const fill = adjustRGBA(WALL_OUTLINE_COLOR, WALL_FILL_SHADE);
+  const sides = [
+    { pts: outerPoints, outer: true },
+    { pts: innerPoints, outer: false }
+  ];
+  for (const side of sides) {
+    if (!side.pts || side.pts.length < 3) continue;
+    const ring = _cwRing(side.pts);
+    const pts = ring.pts;
+    const closed = ring.closed || isLoop;
+    const ccw = _cwArea(pts) >= 0;
+    // left normal is inside for CCW. Outer wall: away from road = outside. Inner wall: away = inside.
+    const wantInside = !side.outer;
+    const leftIsInside = ccw;
+    const sideSign = (wantInside === leftIsInside) ? 1 : -1;
+    const off = _cwOffset(pts, closed, WALL_THICKNESS, sideSign);
+    const n = pts.length;
+    const segCount = closed ? n : n - 1;
+    // group segments by chunk of their start point
+    let runStart = 0;
+    for (let sIdx = 0; sIdx < segCount; sIdx++) {
+      const ch = chunkOfCenter(pts[sIdx].centerIdx);
+      const nextCh = sIdx + 1 < segCount ? chunkOfCenter(pts[sIdx + 1].centerIdx) : -1;
+      if (nextCh !== ch) {
+        worldChunks[ch].walls.push({ pts, off, a: runStart, b: sIdx + 1, fill });
+        runStart = sIdx + 1;
+      }
+    }
+  }
+
+  // Trees and bushes
+  for (const t of bushes) {
+    const ch = chunkOfCenter(t.centerIdx);
+    if (t.type === 'bush') worldChunks[ch].lows.push(t);
+    else worldChunks[ch].trees.push(t);
+  }
+
+  const shadowShift = (h) => h * SHADOW_OFFSET_PER_HEIGHT;
+  const shadowRim = (h) => Math.min(SHADOW_BLUR_MAX, h * SHADOW_BLUR_PER_HEIGHT);
+  const sx = -Math.cos(TREE_LIGHT_ANGLE), sy = -Math.sin(TREE_LIGHT_ANGLE);
+
+  for (const c of worldChunks) {
+    const B = c;
+    // --- walls ---
+    if (c.walls.length) {
+      const drop = WALL_HEIGHT;
+      const ox = sx * shadowShift(drop), oy = sy * shadowShift(drop);
+      const rim = shadowRim(drop);
+      _cwShadowColors(fill, _cwCore, _cwRim);
+      for (const pass of ['core', 'rim']) {
+        vgl.beginStatic();
+        for (const run of c.walls) _cwWallStrip(vgl, run, ox, oy, rim, pass, true);
+        const mesh = vgl.endStatic();
+        if (pass === 'core') c.wallShadowCore = mesh; else c.wallShadowRim = mesh;
+      }
+      vgl.beginStatic();
+      for (const run of c.walls) _cwWallStrip(vgl, run, 0, 0, 0, 'wall', false);
+      c.wall = vgl.endStatic();
+      for (const run of c.walls) {
+        for (let i = run.a; i <= run.b; i++) {
+          const k = i % run.pts.length;
+          _cwBoundsAdd(B, run.pts[k].x, run.pts[k].y);
+          _cwBoundsAdd(B, run.off[k].x, run.off[k].y);
+          _cwBoundsAdd(B, run.pts[k].x + ox, run.pts[k].y + oy);
+          _cwBoundsAdd(B, run.off[k].x + ox, run.off[k].y + oy);
+        }
+      }
+    }
+    // --- bushes (low) and trees ---
+    for (const group of ['lows', 'trees']) {
+      const list = c[group];
+      if (!list.length) continue;
+      const h = group === 'lows' ? BUSH_HEIGHT : TREE_HEIGHT;
+      const ox = sx * shadowShift(h), oy = sy * shadowShift(h);
+      const rim = shadowRim(h);
+      const hulls = list.map(t => {
+        const all = [];
+        for (const sh of t.shapes) for (const p of sh.pts) all.push({ x: p.x + t.x, y: p.y + t.y });
+        return { hull: _cwHull(all), color: t.shapes.length ? t.shapes[0].color : '#0b3d0c' };
+      });
+      for (const pass of ['core', 'rim']) {
+        vgl.beginStatic();
+        for (const hh of hulls) {
+          _cwShadowColors(hh.color, _cwCore, _cwRim);
+          vgl.fillShadowPolygon(hh.hull, ox, oy, rim, _cwCore, _cwRim, pass);
+        }
+        const mesh = vgl.endStatic();
+        if (group === 'lows') { if (pass === 'core') c.lowShadowCore = mesh; else c.lowShadowRim = mesh; }
+        else { if (pass === 'core') c.treeShadowCore = mesh; else c.treeShadowRim = mesh; }
+      }
+      vgl.beginStatic();
+      for (const t of list) t.draw(vgl);
+      const mesh = vgl.endStatic();
+      if (group === 'lows') c.low = mesh; else c.tree = mesh;
+      for (const hh of hulls) {
+        for (const p of hh.hull) {
+          _cwBoundsAdd(B, p.x, p.y);
+          _cwBoundsAdd(B, p.x + ox, p.y + oy);
+        }
+      }
+    }
+    const pad = WALL_THICKNESS + SHADOW_BLUR_MAX + TREE_HEIGHT * 4;
+    B.minX -= pad; B.minY -= pad; B.maxX += pad; B.maxY += pad;
+  }
+}
+
+// Draws a wall run. mode 'wall' draws fill + long-side outlines.
+// Shadow passes draw the strip shifted by (ox, oy); rim pass draws faded rims on long sides.
+function _cwWallStrip(v, run, ox, oy, rim, pass, shadow) {
+  const pts = run.pts, off = run.off, n = pts.length;
+  if (!shadow) {
+    for (let i = run.a; i < run.b; i++) {
+      const j = (i + 1) % n;
+      v.fillConvexPolygon([pts[i], pts[j], off[j], off[i]], run.fill);
+    }
+    const a = [], b = [];
+    for (let i = run.a; i <= run.b; i++) {
+      const k = i % n;
+      a.push(pts[k]); b.push(off[k]);
+    }
+    v.strokePolyline(a, WALL_OUTLINE_COLOR, WALL_LINE_WIDTH, { closed: false, join: 'miter' });
+    v.strokePolyline(b, WALL_OUTLINE_COLOR, WALL_LINE_WIDTH, { closed: false, join: 'miter' });
+    return;
+  }
+  if (pass === 'core') {
+    for (let i = run.a; i < run.b; i++) {
+      const j = (i + 1) % n;
+      v.fillConvexPolygon([
+        { x: pts[i].x + ox, y: pts[i].y + oy }, { x: pts[j].x + ox, y: pts[j].y + oy },
+        { x: off[j].x + ox, y: off[j].y + oy }, { x: off[i].x + ox, y: off[i].y + oy }
+      ], _cwCore);
+    }
+    return;
+  }
+  if (!(rim > 0)) return;
+  // Rim on each long side: band from the shifted edge outward by rim, fading to 0
+  for (const line of [pts, off]) {
+    const other = line === pts ? off : pts;
+    for (let i = run.a; i < run.b; i++) {
+      const j = (i + 1) % n;
+      const ax = line[i].x + ox, ay = line[i].y + oy;
+      const bx = line[j].x + ox, by = line[j].y + oy;
+      // outward direction: away from the other edge
+      let nx = ax - (other[i].x + ox), ny = ay - (other[i].y + oy);
+      const l = Math.hypot(nx, ny) || 1;
+      nx /= l; ny /= l;
+      v.fillFadedBand(
+        ax, ay, bx, by, bx + nx * rim, by + ny * rim, ax + nx * rim, ay + ny * rim,
+        _cwRim
+      );
+    }
+  }
+}
+
+const _visibleChunks = [];
+function visibleWorldChunks(v) {
+  const b = v.getVisibleGroundBounds();
+  _visibleChunks.length = 0;
+  for (const c of worldChunks) {
+    if (!b || (c.maxX >= b.minX && c.minX <= b.maxX && c.maxY >= b.minY && c.minY <= b.maxY)) _visibleChunks.push(c);
+  }
+  return _visibleChunks;
+}
+
+function drawWorldMeshes(v, key, height) {
+  v.setHeight(height);
+  for (const c of _visibleChunks) if (c[key]) v.drawMesh(c[key]);
+}
 
 // Builds the track's graphics: grass, road and lane lines are baked into the
 // raster tile layer (marks later stamp on top), bushes stay a vector mesh.
@@ -567,10 +870,8 @@ function bakeTrackMesh() {
     { draw: () => drawLaneLines() }
   ], { antialias: BG_ANTIALIAS });
 
-  // Bushes stay vector objects in a static mesh
-  vgl.beginStatic();
-  bushes.forEach(bush => bush.draw(vgl));
-  trackMesh = vgl.endStatic();
+  // Trees/bushes are built as chunked cutout meshes by buildWorldChunks()
+  buildWorldChunks();
 }
 
 function initCars() {
@@ -1139,6 +1440,83 @@ function drawTitleScreen(v) {
 
 let zoomFactor = 1;
 
+
+// Draws dead + live cars as flat cutouts at per-part heights with cutout shadows.
+const _cutoutCars = [];
+function drawCutoutCars(v) {
+  const list = _cutoutCars;
+  list.length = 0;
+  for (let i = 0; i < deadCars.length; i++) if (!deadCars[i].dead) list.push(deadCars[i]);
+  for (let i = 0; i < cars.length; i++) if (!cars[i].dead) list.push(cars[i]);
+  const shadows = SHADOWS_ENABLED;
+  const stencil = v.hasStencil();
+  visibleWorldChunks(v);
+
+  if (shadows && stencil) v.clearStencil();
+
+  // --- Ground shadows: walls, bushes, trees, cars share stencil level 0 ---
+  if (shadows) {
+    v.setHeight(0);
+    v.setStencilMode('shadow', 0);
+    drawWorldMeshes(v, 'wallShadowCore', 0);
+    drawWorldMeshes(v, 'lowShadowCore', 0);
+    drawWorldMeshes(v, 'treeShadowCore', 0);
+    for (let i = 0; i < list.length; i++) list[i].drawCutoutShadows(v, 'ground', 'core');
+    v.flush();
+    drawWorldMeshes(v, 'wallShadowRim', 0);
+    drawWorldMeshes(v, 'lowShadowRim', 0);
+    drawWorldMeshes(v, 'treeShadowRim', 0);
+    for (let i = 0; i < list.length; i++) list[i].drawCutoutShadows(v, 'ground', 'rim');
+    v.setStencilMode('off');
+  }
+
+  // --- Cutouts, low to high ---
+  // tires
+  v.setHeight(CAR_TIRE_HEIGHT);
+  for (let i = 0; i < list.length; i++) list[i].drawCutoutPart(v, 'tires');
+  if (shadows && stencil) {
+    v.setStencilMode('receiver', 1);
+    for (let i = 0; i < list.length; i++) list[i].markCutoutReceiver(v, 'tires');
+    v.setStencilMode('shadow', 1);
+    for (let i = 0; i < list.length; i++) list[i].drawCutoutShadows(v, 'tires', 'core');
+    v.flush();
+    for (let i = 0; i < list.length; i++) list[i].drawCutoutShadows(v, 'tires', 'rim');
+    v.setStencilMode('off');
+  }
+
+  // bushes
+  drawWorldMeshes(v, 'low', BUSH_HEIGHT);
+
+  // walls, then car bodies (wall height sits between tires and bodies)
+  drawWorldMeshes(v, 'wall', WALL_HEIGHT);
+  v.setHeight(CAR_BODY_HEIGHT);
+  for (let i = 0; i < list.length; i++) list[i].drawCutoutPart(v, 'body');
+  if (shadows && stencil) {
+    v.setStencilMode('receiver', 2);
+    for (let i = 0; i < list.length; i++) list[i].markCutoutReceiver(v, 'body');
+    v.setStencilMode('shadow', 2);
+    for (let i = 0; i < list.length; i++) list[i].drawCutoutShadows(v, 'body', 'core');
+    v.flush();
+    for (let i = 0; i < list.length; i++) list[i].drawCutoutShadows(v, 'body', 'rim');
+    v.setStencilMode('off');
+  }
+
+  // Upper parts, lowest first
+  for (let upper = 0; upper < 2; upper++) {
+    const finFirst = CAR_FIN_HEIGHT < CAR_ROOF_HEIGHT;
+    const isFin = (upper === 0) ? finFirst : !finFirst;
+    v.setHeight(isFin ? CAR_FIN_HEIGHT : CAR_ROOF_HEIGHT);
+    const part = isFin ? 'fin' : 'roof';
+    for (let i = 0; i < list.length; i++) list[i].drawCutoutPart(v, part);
+  }
+
+  // trees above cars
+  drawWorldMeshes(v, 'tree', TREE_HEIGHT);
+
+  v.setHeight(0);
+  v.setStencilMode('off');
+}
+
 function render() {
   const effectiveZoom = zoomFactor + zoomEffect;
   const camInfo = camera.buildViewProjection(vgl.width, vgl.height, effectiveZoom, gameState === 'stopped');
@@ -1159,8 +1537,7 @@ function render() {
 
   vgl.useLayer('walls');
   // Walls & start line
-  drawPoints(vgl, outerPoints, '#aa9977', null, 4);
-  drawPoints(vgl, innerPoints, '#aa9977', null, 4);
+  // Wall cutouts are drawn by drawCutoutCars
   drawStartLine(vgl);
 
   if (guiLevel === 'debug') {
@@ -1174,17 +1551,19 @@ function render() {
   }
 
   vgl.useLayer('world');
-  // Trees/bushes (static vector mesh) and cars (outlined by 'world' outline pass)
-  vgl.drawMesh(trackMesh);
-  deadCars.forEach(car => car.draw(vgl));
+  // Trees/bushes (static vector mesh)
+  // Trees/bushes are drawn as cutouts by drawCutoutCars
 
   if (guiLevel === 'debug') {
     cars.forEach(car => car.drawVelocityLine(vgl));
     drivers.forEach(driver => driver.drawTargetAngleLine(vgl));
   }
 
-  cars.forEach(car => car.draw(vgl));
+  // Poster-board cutout cars, drawn level by level across all cars:
+  // ground shadows -> tires -> shadows on tires -> bodies -> shadows on bodies -> roofs -> fins
+  drawCutoutCars(vgl);
 
+  vgl.useLayer('fx');
   vgl.useLayer('fx');
   // Effects, pickups, bullets, sparks, explosions (glow via 'fx' bloom pass)
   bgEffects.forEach(eff => eff.draw(vgl));
@@ -1216,7 +1595,7 @@ function render() {
     vgl.drawText(`Zm: ${zoomFactor.toFixed(2)}[${camera.zoomLevel}] ${((((camera.rot % PI2) + PI2) % PI2) / PI * 180).toFixed(0)} Trk: ${trackLengthMiles}mi`, 18, 44, {
       size: 10, color: '#ffffff', align: 'left', lineWidth: 1.3
     });
-    vgl.drawText(`Cam: ${camPreset.name} ${camPreset.pitchDeg}d [T] Out[O] Glow[B]`, 18, 62, {
+    vgl.drawText(`Cam: ${camPreset.name} ${camPreset.pitchDeg}d [T] Shd[H] ${SHADOWS_ENABLED ? 'on' : 'off'}`, 18, 62, {
       size: 10, color: '#88eeff', align: 'left', lineWidth: 1.3
     });
     vgl.drawText(`${shaderStatusText()}  [G] [ ]`, 18, 80, {

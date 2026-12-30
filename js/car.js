@@ -1,3 +1,62 @@
+
+// ---------------------------------------------------------------------------
+// Poster-board cutout cars: each part is a flat cutout at its own height.
+// ---------------------------------------------------------------------------
+const CAR_TIRE_HEIGHT = 1;
+const CAR_BODY_HEIGHT = 3;
+const CAR_ROOF_HEIGHT = 5;
+const CAR_FIN_HEIGHT = 4;
+
+const CAR_FILL_BRIGHTNESS = 0.4;       // body fill brightness relative to the car color
+
+// Scratch polygons (local frames), reused every frame
+const _ctTire = [];
+const _ctBody = [{ x: 0, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 0 }];
+const _ctRoof = [{ x: 0, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 0 }];
+const _ctFin = [{ x: 0, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 0 }];
+const _ctShadowCol = [0, 0, 0, SHADOW_ALPHA];
+const _ctRimCol = [0, 0, 0, SHADOW_ALPHA * SHADOW_RIM_ALPHA];
+
+function _ctRect(out, x, y, w, h) {
+  out[0].x = x;     out[0].y = y;
+  out[1].x = x + w; out[1].y = y;
+  out[2].x = x + w; out[2].y = y + h;
+  out[3].x = x;     out[3].y = y + h;
+  return out;
+}
+
+// Same outline as VecGL._roundedRectPoints
+function _ctRoundedRect(out, x, y, w, h, r) {
+  out.length = 0;
+  const rad = Math.max(0, Math.min(r, Math.abs(w) * 0.5, Math.abs(h) * 0.5));
+  if (rad < 0.25) {
+    out.push({ x: x, y: y }, { x: x + w, y: y }, { x: x + w, y: y + h }, { x: x, y: y + h });
+    return out;
+  }
+  const segs = Math.max(3, Math.min(8, Math.ceil(rad * 0.8)));
+  const corners = [
+    { cx: x + w - rad, cy: y + rad, start: -Math.PI / 2, end: 0 },
+    { cx: x + w - rad, cy: y + h - rad, start: 0, end: Math.PI / 2 },
+    { cx: x + rad, cy: y + h - rad, start: Math.PI / 2, end: Math.PI },
+    { cx: x + rad, cy: y + rad, start: Math.PI, end: Math.PI * 1.5 }
+  ];
+  for (let c = 0; c < 4; c++) {
+    const cn = corners[c];
+    for (let i = 0; i <= segs; i++) {
+      const a = cn.start + ((cn.end - cn.start) * i) / segs;
+      out.push({ x: cn.cx + Math.cos(a) * rad, y: cn.cy + Math.sin(a) * rad });
+    }
+  }
+  return out;
+}
+
+function _ctShadowColors(fill) {
+  const c = VecGL.parseColor(fill);
+  const r = c[0] * SHADOW_TINT, g = c[1] * SHADOW_TINT, b = c[2] * SHADOW_TINT;
+  _ctShadowCol[0] = r; _ctShadowCol[1] = g; _ctShadowCol[2] = b; _ctShadowCol[3] = SHADOW_ALPHA;
+  _ctRimCol[0] = r; _ctRimCol[1] = g; _ctRimCol[2] = b; _ctRimCol[3] = SHADOW_ALPHA * SHADOW_RIM_ALPHA;
+}
+
 class Car {
   constructor(name, x, y, color ) {
     this.name=name;
@@ -37,7 +96,7 @@ class Car {
     this.lastHitTime = 0;
     
     this.color = color;
-    this.bodyColor = adjustRGBA(color, 0.35);
+    this.bodyColor = adjustRGBA(color, CAR_FILL_BRIGHTNESS);
     
     this.dead = false;
     this.crashReason = null;
@@ -645,6 +704,188 @@ class Car {
       v.strokeRect(-finWidth / 2, -finHeight / 2, finWidth, finHeight, this.color, lw);
       v.restore();
     }
+  }
+
+
+  // Cutout geometry in the car's local frame (x forward)
+  _ctDims() {
+    const d = this._ctD || (this._ctD = {});
+    d.rearHeight = this.height + 2;
+    d.frontHeight = this.height;
+    d.halfWidth = this.width / 2;
+    d.tireWidth = 6;
+    d.tireHeight = 3;
+    d.tireOffsetX = this.width / 2 - d.tireWidth / 2 - 1;
+    d.tireOffsetY = this.height / 2 + d.tireHeight / 2;
+    d.cornerRadius = 1;
+    d.squareHeight = this.height - 3;
+    d.squareWidth = d.squareHeight - 2;
+    d.finHeight = this.height + 3;
+    d.finWidth = d.finHeight * 0.3;
+    d.finOffsetX = -this.width * 0.6 + d.finWidth / 2;
+    return d;
+  }
+
+  _ctBodyPoly() {
+    const d = this._ctDims();
+    const c = _ctBody;
+    c[0].x = -d.halfWidth; c[0].y = d.rearHeight / 2;
+    c[1].x = d.halfWidth;  c[1].y = d.frontHeight / 2;
+    c[2].x = d.halfWidth;  c[2].y = -d.frontHeight / 2;
+    c[3].x = -d.halfWidth; c[3].y = -d.rearHeight / 2;
+    return c;
+  }
+
+  _ctRoofPoly() {
+    const d = this._ctDims();
+    return _ctRect(_ctRoof, -d.squareWidth / 2, -d.squareHeight / 2, d.squareWidth, d.squareHeight);
+  }
+
+  _ctFinPoly() {
+    const d = this._ctDims();
+    return _ctRect(_ctFin, d.finOffsetX - d.finWidth / 2, -d.finHeight / 2, d.finWidth, d.finHeight);
+  }
+
+  _ctTirePoly() {
+    if (_ctTire.length === 0) {
+      const d = this._ctDims();
+      _ctRoundedRect(_ctTire, -d.tireWidth / 2, -d.tireHeight / 2, d.tireWidth, d.tireHeight, d.cornerRadius);
+    }
+    return _ctTire;
+  }
+
+  _ctBeginLocal(v) {
+    v.save();
+    v.translate(this.x, this.y);
+    v.rotate(this.bodyAngle);
+  }
+
+  _ctBeginTire(v, front, side) {
+    const d = this._ctDims();
+    v.save();
+    v.translate(this.x, this.y);
+    v.rotate(this.bodyAngle);
+    v.translate(front ? d.tireOffsetX : -d.tireOffsetX, side * d.tireOffsetY);
+    if (front) v.rotate(this.steeringAngle);
+  }
+
+  // part: 'tires' | 'body' | 'roof' | 'fin'
+  drawCutoutPart(v, part, lineScale = 1) {
+    if (this.dead) return;
+    const lw = 1 * lineScale;
+    const d = this._ctDims();
+    if (part === 'tires') {
+      const tire = this._ctTirePoly();
+      for (let f = 0; f < 2; f++) {
+        for (let sd = -1; sd <= 1; sd += 2) {
+          this._ctBeginTire(v, f === 0, sd);
+          v.fillConvexPolygon(tire, '#000000');
+          v.strokeRoundedRect(-d.tireWidth / 2, -d.tireHeight / 2, d.tireWidth, d.tireHeight, d.cornerRadius, '#999999', lw);
+          v.restore();
+        }
+      }
+    } else if (part === 'body') {
+      const body = this._ctBodyPoly();
+      this._ctBeginLocal(v);
+      v.fillConvexPolygon(body, this.bodyColor);
+      v.strokePolyline(body, this.color, lw, { closed: true, join: 'miter' });
+      v.restore();
+    } else if (part === 'roof') {
+      const d2 = d;
+      this._ctBeginLocal(v);
+      v.fillRect(-d2.squareWidth / 2, -d2.squareHeight / 2, d2.squareWidth, d2.squareHeight, this.bodyColor);
+      v.strokeRect(-d2.squareWidth / 2, -d2.squareHeight / 2, d2.squareWidth, d2.squareHeight, this.color, lw);
+      v.restore();
+    } else if (part === 'fin') {
+      this._ctBeginLocal(v);
+      v.translate(d.finOffsetX, 0);
+      v.fillRect(-d.finWidth / 2, -d.finHeight / 2, d.finWidth, d.finHeight, this.bodyColor);
+      v.strokeRect(-d.finWidth / 2, -d.finHeight / 2, d.finWidth, d.finHeight, this.color, lw);
+      v.restore();
+    }
+  }
+
+  // Writes this car's receiver shape; the caller sets the stencil mode once for the level.
+  markCutoutReceiver(v, part, lineScale = 1) {
+    if (this.dead) return;
+    const lw = 1 * lineScale;
+    if (part === 'tires') {
+      const d = this._ctDims();
+      const tire = this._ctTirePoly();
+      for (let f = 0; f < 2; f++) {
+        for (let sd = -1; sd <= 1; sd += 2) {
+          this._ctBeginTire(v, f === 0, sd);
+          v.fillConvexPolygon(tire, '#000000');
+          v.strokeRoundedRect(-d.tireWidth / 2, -d.tireHeight / 2, d.tireWidth, d.tireHeight, d.cornerRadius, '#999999', lw);
+          v.restore();
+        }
+      }
+    } else if (part === 'body') {
+      const body = this._ctBodyPoly();
+      this._ctBeginLocal(v);
+      v.fillConvexPolygon(body, '#000000');
+      v.strokePolyline(body, this.color, lw, { closed: true, join: 'miter' });
+      v.restore();
+    }
+  }
+
+  // Shadow offset in world, rotated into a frame rotated by frameAngle.
+  _ctShadowOffset(drop, frameAngle, out) {
+    const len = drop * SHADOW_OFFSET_PER_HEIGHT;
+    const wx = -Math.cos(TREE_LIGHT_ANGLE) * len;
+    const wy = -Math.sin(TREE_LIGHT_ANGLE) * len;
+    const c = Math.cos(frameAngle), sn = Math.sin(frameAngle);
+    out.x = wx * c + wy * sn;
+    out.y = -wx * sn + wy * c;
+    return out;
+  }
+
+  // Draws this car's shadows onto one receiver.
+  // receiver: 'ground' | 'tires' | 'body'
+  // pass: 'core' | 'rim'. The caller sets the stencil mode once for the level.
+  drawCutoutShadows(v, receiver, pass) {
+    if (this.dead || !SHADOWS_ENABLED) return;
+    const shape = pass === 'core' ? 'core' : 'rim';
+    const recvH = receiver === 'ground' ? 0 : (receiver === 'tires' ? CAR_TIRE_HEIGHT : CAR_BODY_HEIGHT);
+    const off = this._ctOff || (this._ctOff = { x: 0, y: 0 });
+
+    // Tires -> ground
+    if (receiver === 'ground') {
+      const drop = CAR_TIRE_HEIGHT;
+      const rim = Math.min(SHADOW_BLUR_MAX, drop * SHADOW_BLUR_PER_HEIGHT);
+      _ctShadowColors('#000000');
+      const tire = this._ctTirePoly();
+      for (let f = 0; f < 2; f++) {
+        for (let sd = -1; sd <= 1; sd += 2) {
+          this._ctBeginTire(v, f === 0, sd);
+          this._ctShadowOffset(drop, this.bodyAngle + (f === 0 ? this.steeringAngle : 0), off);
+          v.fillShadowPolygon(tire, off.x, off.y, rim, _ctShadowCol, _ctRimCol, shape);
+          v.restore();
+        }
+      }
+    }
+
+    // Body -> tires, ground
+    if (CAR_BODY_HEIGHT > recvH) {
+      this._ctCasterShadow(v, this._ctBodyPoly(), CAR_BODY_HEIGHT - recvH, off, shape);
+    }
+    // Roof -> body, tires, ground
+    if (CAR_ROOF_HEIGHT > recvH) {
+      this._ctCasterShadow(v, this._ctRoofPoly(), CAR_ROOF_HEIGHT - recvH, off, shape);
+    }
+    // Fin -> body, tires, ground
+    if (CAR_FIN_HEIGHT > recvH) {
+      this._ctCasterShadow(v, this._ctFinPoly(), CAR_FIN_HEIGHT - recvH, off, shape);
+    }
+  }
+
+  _ctCasterShadow(v, poly, drop, off, shape) {
+    const rim = Math.min(SHADOW_BLUR_MAX, drop * SHADOW_BLUR_PER_HEIGHT);
+    _ctShadowColors(this.bodyColor);
+    this._ctBeginLocal(v);
+    this._ctShadowOffset(drop, this.bodyAngle, off);
+    v.fillShadowPolygon(poly, off.x, off.y, rim, _ctShadowCol, _ctRimCol, shape);
+    v.restore();
   }
 
   drawVelocityLine(v) {

@@ -1,3 +1,13 @@
+// Cutout shadows shared by cars, walls, trees and bushes (sun direction = TREE_LIGHT_ANGLE, shadows fall away from it)
+let SHADOWS_ENABLED = true;
+const SHADOW_OFFSET_PER_HEIGHT = 0.7;  // shadow shift per unit of height drop
+const SHADOW_BLUR_PER_HEIGHT = 0.2;     // soft rim width per unit of height drop
+const SHADOW_BLUR_MAX = 1.0;           // cap on the soft rim width, world units
+const SHADOW_TINT = 0.3;              // hint of the caster's fill color in the shadow
+const SHADOW_ALPHA = 0.65;             // shadow opacity
+const SHADOW_RIM_ALPHA = 0.3;          // rim opacity at the core edge, fraction of SHADOW_ALPHA
+
+
 /*
   RaCer.js (BattleCart 3000 - WebGL 2 Vector Edition)
 
@@ -127,18 +137,6 @@ let simSpeedFactor = getLocalStorage('racierSimSpeed', 1, parseFloat);
 
 const guiLevels = ['info', 'off', 'debug'];
 
-// Per-layer vector effects: silhouettes on 'world' (trees & cars), bloom on 'fx' (sparks/bullets/explosions)
-let OUTLINE_ENABLED = true;
-const OUTLINE_COLOR = '#061208';
-const OUTLINE_ALPHA = 0.85;
-const OUTLINE_THICKNESS = 1.5;        // screen pixels (scaled by DPR)
-const OUTLINE_ALPHA_THRESHOLD = 0.75; // ignores semi-transparent shadows
-
-let GLOW_ENABLED = true;
-const GLOW_STRENGTH = 0.9;
-const GLOW_THRESHOLD = 0.55;
-const GLOW_RADIUS = 2.5;
-
 // Shader presets (G cycles) and pixel size ([ and ])
 const vecShaders = new VecShaders(vgl);
 const shaderPresetCycle = ['off', 'crt', 'crt_heavy', 'slats', 'crt_slats', 'world_slats'];
@@ -162,33 +160,10 @@ function applyShaderPixelSize() {
   }
 }
 
-function applyWorldEffects() {
-  vecShaders.remove('world_outline');
-  vecShaders.remove('fx_glow');
-  if (OUTLINE_ENABLED) {
-    vecShaders.add('outline', {
-      thickness: OUTLINE_THICKNESS,
-      color: OUTLINE_COLOR,
-      alpha: OUTLINE_ALPHA,
-      threshold: OUTLINE_ALPHA_THRESHOLD
-    }, { id: 'world_outline', target: 'world', mix: 100 });
-  }
-  if (GLOW_ENABLED) {
-    vecShaders.add('bloom', {
-      strength: GLOW_STRENGTH,
-      threshold: GLOW_THRESHOLD,
-      radius: GLOW_RADIUS
-    }, { id: 'fx_glow', target: 'fx', mix: 100 });
-  }
-  // Keep preset name intact so G cycling and HUD status stay accurate
-  vecShaders.presetName = currentShaderPreset;
-}
-
 function setShaderPreset(name) {
   if (!vecShaders.applyPreset(name)) return;
   currentShaderPreset = name;
   applyShaderPixelSize();
-  applyWorldEffects();
   localStorage.setItem('racerShaderPreset', name);
   shaderNoticeTimer = 2.5;
 }
@@ -295,19 +270,11 @@ gt.addEventListener('keydown', (event) => {
       const p = camera.cyclePreset();
       showHudNotice(`Cam: ${p.name} (${p.pitchDeg} deg)`);
     }
-  } else if (event.key.toLowerCase() === 'o') {
+  } else if (event.key.toLowerCase() === 'h') {
     event.preventDefault();
     if (!event.repeat) {
-      OUTLINE_ENABLED = !OUTLINE_ENABLED;
-      applyWorldEffects();
-      showHudNotice(`Outlines: ${OUTLINE_ENABLED ? 'ON' : 'OFF'}`);
-    }
-  } else if (event.key.toLowerCase() === 'b') {
-    event.preventDefault();
-    if (!event.repeat) {
-      GLOW_ENABLED = !GLOW_ENABLED;
-      applyWorldEffects();
-      showHudNotice(`Glow: ${GLOW_ENABLED ? 'ON' : 'OFF'}`);
+      SHADOWS_ENABLED = !SHADOWS_ENABLED;
+      showHudNotice('Shadows: ' + (SHADOWS_ENABLED ? 'ON' : 'OFF'));
     }
   }
 });

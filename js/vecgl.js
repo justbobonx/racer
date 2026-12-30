@@ -392,6 +392,29 @@
   // =========================================================================
   // Fluent Path Builder (lines, quadratic curves, arcs, rounded rects)
   // =========================================================================
+  // Attaches a stencil (DEPTH24_STENCIL8) renderbuffer to the currently bound framebuffer.
+  function attachStencilBuffer(gl, w, h, samples) {
+    const rb = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+    if (samples > 1) {
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.DEPTH24_STENCIL8, w, h);
+    } else {
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH24_STENCIL8, w, h);
+    }
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, rb);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE ||
+        (gl.getParameter(gl.STENCIL_BITS) || 0) < 8) {
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, null);
+      gl.deleteRenderbuffer(rb);
+      return null;
+    }
+    gl.clearStencil(0);
+    gl.stencilMask(0xff);
+    gl.clear(gl.STENCIL_BUFFER_BIT);
+    return rb;
+  }
+
   class VecPath {
     constructor() {
       this.points = [];
@@ -667,11 +690,12 @@
     uniform mat4 u_viewProj;
     uniform mat3 u_matrix;
     uniform vec3 u_haze;      // x = startDist, y = endDist, z = strength
+    uniform float u_height;   // height above the ground plane, world units
     out vec4 v_color;
     out float v_fog;
     void main() {
       vec3 p = u_matrix * vec3(a_pos, 1.0);
-      gl_Position = u_viewProj * vec4(p.xy, 0.0, 1.0);
+      gl_Position = u_viewProj * vec4(p.xy, u_height, 1.0);
       v_color = a_color;
       v_fog = (u_haze.z > 0.0)
         ? clamp((gl_Position.w - u_haze.x) / max(u_haze.y - u_haze.x, 1.0), 0.0, 1.0) * u_haze.z
@@ -1153,7 +1177,7 @@
         antialias: opts.antialias !== false,
         alpha: !!opts.alpha,
         depth: false,
-        stencil: false,
+        stencil: true,
         premultipliedAlpha: false,
         preserveDrawingBuffer: !!opts.preserveDrawingBuffer
       });
@@ -1177,6 +1201,14 @@
       this._uMat = gl.getUniformLocation(this._vecProg, 'u_matrix');
       this._uHaze = gl.getUniformLocation(this._vecProg, 'u_haze');
       this._uHazeColor = gl.getUniformLocation(this._vecProg, 'u_hazeColor');
+      this._uHeight = gl.getUniformLocation(this._vecProg, 'u_height');
+      this._drawHeight = 0;
+      const ctxAttrs = gl.getContextAttributes();
+      this._canvasStencilOK = !!(ctxAttrs && ctxAttrs.stencil) && (gl.getParameter(gl.STENCIL_BITS) || 0) >= 8;
+      this._stencilOK = this._canvasStencilOK;
+      this._stencilMode = 'off';
+      this._stencilRef = 0;
+      this._stencilActive = false;
 
       this._vigProg = createProgram(gl, FULLSCREEN_VS, VIGNETTE_FS);
       this._uVigColor = gl.getUniformLocation(this._vigProg, 'u_color');
@@ -1360,6 +1392,7 @@
         gl.deleteFramebuffer(this._fbo.pingFbo[i]);
         gl.deleteTexture(this._fbo.pingTex[i]);
       }
+      if (this._fbo.msaaStencilRb) gl.deleteRenderbuffer(this._fbo.msaaStencilRb);
       if (this._fbo.compFbo) {
         gl.deleteFramebuffer(this._fbo.compFbo);
         gl.deleteTexture(this._fbo.compTex);
@@ -1386,6 +1419,7 @@
         gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, w, h);
       }
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, msaaRb);
+      const msaaStencilRb = attachStencilBuffer(gl, w, h, samples);
 
       const pingFbo = [];
       const pingTex = [];
@@ -1418,7 +1452,7 @@
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, compTex, 0);
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      this._fbo = { msaaFbo, msaaRb, pingFbo, pingTex, compFbo, compTex, w, h };
+      this._fbo = { msaaFbo, msaaRb, msaaStencilRb, pingFbo, pingTex, compFbo, compTex, w, h };
     }
 
     _ensureShaderTargets() {
@@ -1488,7 +1522,10 @@
         gl.bindFramebuffer(gl.FRAMEBUFFER, layer.target.msaaFbo);
         if (!layer.used) {
           gl.clearColor(0, 0, 0, 0);
-          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.stencilMask(0xff);
+          gl.clearStencil(0);
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+          if (this._stencilActive && this._stencilMode === 'shadow') gl.stencilMask(0x80);
           layer.used = true;
         }
       } else if (this._postEnabled && this._fbo) {
@@ -1512,6 +1549,7 @@
         gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, w, h);
       }
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, msaaRb);
+      const stencilRb = attachStencilBuffer(gl, w, h, samples);
 
       const tex = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -1524,7 +1562,7 @@
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      return { msaaFbo, msaaRb, fbo, tex, w, h };
+      return { msaaFbo, msaaRb, stencilRb, fbo, tex, w, h };
     }
 
     _destroyLayerTargets() {
@@ -1535,6 +1573,7 @@
         if (!t) continue;
         gl.deleteFramebuffer(t.msaaFbo);
         gl.deleteRenderbuffer(t.msaaRb);
+        if (t.stencilRb) gl.deleteRenderbuffer(t.stencilRb);
         gl.deleteFramebuffer(t.fbo);
         gl.deleteTexture(t.tex);
         layer.target = null;
@@ -1562,6 +1601,13 @@
       this._camEye = null;
       this._camHaze = [0, 1, 0];
       this._camHazeColor = [0, 0, 0];
+      this._drawHeight = 0;
+      if (this._stencilMode !== 'off' || this._stencilActive) {
+        this._stencilMode = 'off';
+        this._stencilRef = 0;
+        this._stencilActive = false;
+        this._applyStencilState();
+      }
 
       this._frameClear = clearColor ? parseColor(clearColor) : [0, 0, 0, 1];
       this._layerIndex = 0;
@@ -1583,7 +1629,9 @@
         if (clearColor) {
           const c = this._frameClear;
           gl.clearColor(c[0], c[1], c[2], c[3]);
-          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.stencilMask(0xff);
+          gl.clearStencil(0);
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
         }
       }
     }
@@ -1607,7 +1655,9 @@
             if (!layer.used) {
               gl.bindFramebuffer(gl.FRAMEBUFFER, layer.target.msaaFbo);
               gl.clearColor(0, 0, 0, 0);
-              gl.clear(gl.COLOR_BUFFER_BIT);
+              gl.stencilMask(0xff);
+              gl.clearStencil(0);
+              gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
               layer.used = true;
             }
             this._resolveInto(layer.target.msaaFbo, layer.target.fbo, f.w, f.h);
@@ -1925,6 +1975,7 @@
       gl.uniformMatrix4fv(this._uVP, false, this._activeViewProj());
       gl.uniform3f(this._uHaze, this._camHaze[0], this._camHaze[1], this._camHaze[2]);
       gl.uniform3f(this._uHazeColor, this._camHazeColor[0], this._camHazeColor[1], this._camHazeColor[2]);
+      gl.uniform1f(this._uHeight, this._drawHeight);
       // Column-major mat3 for GLSL
       gl.uniformMatrix3fv(this._uMat, false, [
         m[0], m[1], 0,
@@ -1959,6 +2010,25 @@
           }
         }
       }
+    }
+
+    _pushTriShaded(x0, y0, x1, y1, x2, y2, colors) {
+      const m = this._mat;
+      this._ensureCapacity(18);
+      const buf = this._recordBuf || this._batchData;
+      let o = this._recordBuf ? this._recordCount : this._batchCount;
+      const xs = this._shTsX || (this._shTsX = [0, 0, 0]);
+      const ys = this._shTsY || (this._shTsY = [0, 0, 0]);
+      xs[0] = x0; xs[1] = x1; xs[2] = x2;
+      ys[0] = y0; ys[1] = y1; ys[2] = y2;
+      for (let i = 0; i < 3; i++) {
+        const c = colors[i];
+        buf[o++] = m[0] * xs[i] + m[2] * ys[i] + m[4];
+        buf[o++] = m[1] * xs[i] + m[3] * ys[i] + m[5];
+        buf[o++] = c[0]; buf[o++] = c[1]; buf[o++] = c[2]; buf[o++] = c[3];
+      }
+      if (this._recordBuf) this._recordCount = o;
+      else this._batchCount = o;
     }
 
     _pushTri(x0, y0, x1, y1, x2, y2, c) {
@@ -2018,6 +2088,7 @@
       gl.uniformMatrix4fv(this._uVP, false, this._activeViewProj());
       gl.uniform3f(this._uHaze, this._camHaze[0], this._camHaze[1], this._camHaze[2]);
       gl.uniform3f(this._uHazeColor, this._camHazeColor[0], this._camHazeColor[1], this._camHazeColor[2]);
+      gl.uniform1f(this._uHeight, this._drawHeight);
       gl.uniformMatrix3fv(this._uMat, false, [
         1, 0, 0,
         0, 1, 0,
@@ -2029,6 +2100,167 @@
       gl.drawArrays(gl.TRIANGLES, 0, this._batchCount / 6);
       gl.bindVertexArray(null);
       this._batchCount = 0;
+    }
+
+
+    // -----------------------------------------------------------------------
+    // Height above the ground plane (flat cutouts) and stencil helpers
+    // -----------------------------------------------------------------------
+    // Sets the height (world units) for later vector drawing. Flushes first.
+    setHeight(z) {
+      const h = (typeof z === 'number' && isFinite(z)) ? z : 0;
+      if (h === this._drawHeight) return;
+      this.flush();
+      this._drawHeight = h;
+    }
+
+    getHeight() {
+      return this._drawHeight;
+    }
+
+    // Stencil availability depends on the target the current frame draws into.
+    hasStencil() {
+      if (this._layerIsolated) {
+        const t = this._layers[this._layerIndex].target;
+        this._stencilOK = !!(t && t.stencilRb);
+      } else if (this._postEnabled && this._fbo) {
+        this._stencilOK = !!this._fbo.msaaStencilRb;
+      } else {
+        this._stencilOK = !!this._canvasStencilOK;
+      }
+      return this._stencilOK;
+    }
+
+    clearStencil() {
+      this.flush();
+      if (!this.hasStencil()) return;
+      const gl = this.gl;
+      gl.stencilMask(0xff);
+      gl.clearStencil(0);
+      gl.clear(gl.STENCIL_BUFFER_BIT);
+      if (this._stencilActive && this._stencilMode === 'shadow') gl.stencilMask(0x80);
+    }
+
+    // Shared stencil modes for one level:
+    //   'receiver'      : mark receiver surface with ref, no color
+    //   'receiverColor' : draw normally and mark receiver surface with ref
+    //   'shadow'        : draw where stencil == ref and set bit 7 in the same draw,
+    //                     so overlapping shadows on this level do not stack
+    //   'off'           : restore normal drawing
+    setStencilMode(mode, ref) {
+      mode = mode || 'off';
+      const r = mode === 'off' ? 0 : ((ref || 0) & 0x7f);
+      const active = mode !== 'off' && this.hasStencil();
+      if (mode === this._stencilMode && r === this._stencilRef && active === this._stencilActive) return;
+      this.flush();
+      this._stencilMode = mode;
+      this._stencilRef = r;
+      this._stencilActive = active;
+      this._applyStencilState();
+    }
+
+    _applyStencilState() {
+      const gl = this.gl;
+      const mode = this._stencilMode;
+      const r = this._stencilRef;
+      gl.stencilMask(0xff);
+      if (this._stencilActive && (mode === 'receiver' || mode === 'receiverColor')) {
+        gl.enable(gl.STENCIL_TEST);
+        gl.stencilFunc(gl.ALWAYS, r, 0xff);
+        gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE);
+      } else if (this._stencilActive && mode === 'shadow') {
+        gl.enable(gl.STENCIL_TEST);
+        gl.stencilFunc(gl.EQUAL, r, 0xff);
+        gl.stencilOp(gl.KEEP, gl.KEEP, gl.INVERT);
+        gl.stencilMask(0x80);
+      } else {
+        gl.disable(gl.STENCIL_TEST);
+        gl.stencilFunc(gl.ALWAYS, 0, 0xff);
+        gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+      }
+      const hide = mode === 'receiver';
+      gl.colorMask(!hide, !hide, !hide, !hide);
+    }
+
+    // Tiles have no stencil buffer and are drawn flat; restore the scene state afterwards.
+    _beginTileState() {
+      const gl = this.gl;
+      gl.disable(gl.STENCIL_TEST);
+      gl.colorMask(true, true, true, true);
+      gl.useProgram(this._vecProg);
+      gl.uniform1f(this._uHeight, 0);
+    }
+
+    _endTileState() {
+      this._bindDrawTarget();
+      this._stencilActive = this._stencilMode !== 'off' && this.hasStencil();
+      this._applyStencilState();
+      this._restoreBlendFunc();
+    }
+
+    // Quad with per-vertex alpha: inner edge (x0,y0)-(x1,y1) uses color, outer edge fades to alpha 0.
+    fillFadedBand(x0, y0, x1, y1, x2, y2, x3, y3, color) {
+      const outer = this._fbOuter || (this._fbOuter = [0, 0, 0, 0]);
+      outer[0] = color[0]; outer[1] = color[1]; outer[2] = color[2]; outer[3] = 0;
+      this._pushTriShaded(x0, y0, x1, y1, x2, y2, [color, color, outer]);
+      this._pushTriShaded(x0, y0, x2, y2, x3, y3, [color, outer, outer]);
+    }
+
+    // Shadow of a convex polygon shifted by (ox, oy) in local units.
+    // part: 'core' (solid core only), 'rim' (faded outer rim only), otherwise both.
+    // coreColor / rimColor: [r, g, b, a]. Rim fades from rimColor at the core edge to alpha 0.
+    fillShadowPolygon(points, ox, oy, rimWidth, coreColor, rimColor, part) {
+      const n = points ? points.length : 0;
+      if (n < 3 || n > 128) return;
+      const X = this._shX || (this._shX = new Float64Array(128));
+      const Y = this._shY || (this._shY = new Float64Array(128));
+      const RX = this._shRX || (this._shRX = new Float64Array(128));
+      const RY = this._shRY || (this._shRY = new Float64Array(128));
+      let area = 0;
+      for (let i = 0; i < n; i++) {
+        const j = (i + 1) % n;
+        area += points[i].x * points[j].y - points[j].x * points[i].y;
+      }
+      const sgn = area >= 0 ? 1 : -1;
+      for (let i = 0; i < n; i++) {
+        X[i] = points[i].x + ox;
+        Y[i] = points[i].y + oy;
+      }
+      if (part !== 'rim') {
+        for (let i = 1; i < n - 1; i++) {
+          this._pushTri(X[0], Y[0], X[i], Y[i], X[i + 1], Y[i + 1], coreColor);
+        }
+        if (part === 'core') return;
+      }
+      if (!(rimWidth > 0)) return;
+      for (let i = 0; i < n; i++) {
+        const ip = (i - 1 + n) % n, inx = (i + 1) % n;
+        let d0x = X[i] - X[ip], d0y = Y[i] - Y[ip];
+        let l = Math.hypot(d0x, d0y) || 1; d0x /= l; d0y /= l;
+        let d1x = X[inx] - X[i], d1y = Y[inx] - Y[i];
+        l = Math.hypot(d1x, d1y) || 1; d1x /= l; d1y /= l;
+        const n0x = sgn * d0y, n0y = -sgn * d0x;
+        const n1x = sgn * d1y, n1y = -sgn * d1x;
+        let mx = n0x + n1x, my = n0y + n1y;
+        const ml = Math.hypot(mx, my);
+        if (ml < 1e-6) { mx = n1x; my = n1y; }
+        else { mx /= ml; my /= ml; }
+        const dot = Math.max(0.34, mx * n1x + my * n1y);
+        const sc = rimWidth / dot;
+        RX[i] = X[i] + mx * sc;
+        RY[i] = Y[i] + my * sc;
+      }
+      const rc = rimColor;
+      const outer = this._shOuter || (this._shOuter = [0, 0, 0, 0]);
+      outer[0] = rc[0]; outer[1] = rc[1]; outer[2] = rc[2]; outer[3] = 0;
+      const cols = this._shCols || (this._shCols = [null, null, null]);
+      for (let i = 0; i < n; i++) {
+        const j = (i + 1) % n;
+        cols[0] = rc; cols[1] = rc; cols[2] = outer;
+        this._pushTriShaded(X[i], Y[i], X[j], Y[j], RX[j], RY[j], cols);
+        cols[0] = rc; cols[1] = outer; cols[2] = outer;
+        this._pushTriShaded(X[i], Y[i], RX[j], RY[j], RX[i], RY[i], cols);
+      }
     }
 
     // -----------------------------------------------------------------------
@@ -2737,6 +2969,7 @@
 
       const size = layer.tileSize;
       const ppu = layer.pxPerUnit;
+      this._beginTileState();
       gl.useProgram(this._vecProg);
       gl.uniformMatrix4fv(this._uVP, false, writeOrthoMat4(this._tileOrthoMat, size, size));
       gl.uniform3f(this._uHaze, 0, 1, 0);
@@ -2773,8 +3006,7 @@
       gl.bindVertexArray(null);
 
       // Restore frame target, viewport and blend
-      this._bindDrawTarget();
-      this._restoreBlendFunc();
+      this._endTileState();
     }
 
     _ensureNoiseProgram() {
@@ -2912,6 +3144,7 @@
       gl.enable(gl.BLEND);
       gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       const tileVP = writeOrthoMat4(this._tileOrthoMat, size, size);
+      this._beginTileState();
       gl.useProgram(this._vecProg);
       gl.uniformMatrix4fv(this._uVP, false, tileVP);
       gl.uniform3f(this._uHaze, 0, 1, 0);
@@ -2989,8 +3222,7 @@
         gl.deleteRenderbuffer(msRb);
       }
 
-      this._bindDrawTarget();
-      this._restoreBlendFunc();
+      this._endTileState();
     }
 
     // Draws a tile layer under the current transform, into the current layer/target

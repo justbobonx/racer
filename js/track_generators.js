@@ -311,11 +311,13 @@
           y: curr.y + normToPrevY * offsetDist,
           width: curr.width
         };
+        if (curr.centerIdx !== undefined) pointToPrev.centerIdx = curr.centerIdx;
         const pointToNext = {
           x: curr.x + normToNextX * offsetDist,
           y: curr.y + normToNextY * offsetDist,
           width: curr.width
         };
+        if (curr.centerIdx !== undefined) pointToNext.centerIdx = curr.centerIdx;
 
         points.splice(i, 1, pointToPrev, pointToNext);
         i += 2;
@@ -456,6 +458,25 @@
     const i = hit.i;
     const j = hit.j;
     const P = Object.assign({}, ring[(i + 1) % n], { x: hit.p.x, y: hit.p.y });
+    // Section tags: the crossing point records the centerIdx range swallowed by the removed loop
+    if (ring[i].centerIdx !== undefined) {
+      const loop1Idx = [];
+      for (let k = i + 1; k <= j; k++) if (ring[k].centerIdx !== undefined) loop1Idx.push(ring[k].centerIdx);
+      const loop2Idx = [];
+      for (let k = j + 1; k < n; k++) if (ring[k].centerIdx !== undefined) loop2Idx.push(ring[k].centerIdx);
+      for (let k = 0; k <= i; k++) if (ring[k].centerIdx !== undefined) loop2Idx.push(ring[k].centerIdx);
+      const a1 = Math.abs(_ringArea([P].concat(ring.slice(i + 1, j + 1))));
+      const a2 = Math.abs(_ringArea([P].concat(ring.slice(j + 1), ring.slice(0, i + 1))));
+      let keep1;
+      if (Math.abs(a1 - a2) > 1e-3) keep1 = a1 >= a2;
+      else keep1 = _ringPerimeter([P].concat(ring.slice(i + 1, j + 1))) >= _ringPerimeter([P].concat(ring.slice(j + 1), ring.slice(0, i + 1)));
+      const gone = keep1 ? loop2Idx : loop1Idx;
+      if (gone.length) {
+        P.centerIdxFrom = Math.min.apply(null, gone);
+        P.centerIdxTo = Math.max.apply(null, gone);
+      }
+      if (P.centerIdx === undefined) P.centerIdx = ring[i].centerIdx;
+    }
 
     const loop1 = [P];
     for (let k = i + 1; k <= j; k++) loop1.push(ring[k]);
@@ -643,7 +664,8 @@
         x: nx,
         y: ny,
         angle: Math.atan2(ny - centerY, nx - centerX),
-        width: curr.width
+        width: curr.width,
+        centerIdx: i
       });
     }
 
@@ -1054,6 +1076,23 @@
     placeAlongSide(innerPoints, 'inner');
     for (let i = 0; i < pendingGroups.length; i++) pendingGroups[i]();
     for (let i = 0; i < pendingBushes.length; i++) pendingBushes[i]();
+    // Tag each tree/bush with the centerIdx of the wall piece it sits beside
+    for (let si = 0; si < specs.length; si++) {
+      const sp = specs[si];
+      let best = Infinity;
+      let tag;
+      const walls = [outerPoints, innerPoints];
+      for (let w = 0; w < 2; w++) {
+        const pts = walls[w];
+        for (let k = 0; k < pts.length; k++) {
+          const dx = pts[k].x - sp.x, dy = pts[k].y - sp.y;
+          const dd = dx * dx + dy * dy;
+          if (dd < best) { best = dd; tag = pts[k].centerIdx; }
+        }
+      }
+      if (tag !== undefined) sp.centerIdx = tag;
+    }
+
     // Draw bushes first so trees sit on top of any slight overlap
     return specs.filter(function (o) { return o.type === 'bush'; })
       .concat(specs.filter(function (o) { return o.type !== 'bush'; }));
@@ -1112,6 +1151,20 @@
 
       const bounds = calculateTrackBoundingBox(outerPoints);
       const bushes = generateBushSpecs(outerPoints, innerPoints);
+      const sectionCount = Math.max(0, centerPoints.length - 1);
+      const wallSections = [];
+      for (let i = 0; i < sectionCount; i++) wallSections.push({ centerIdx: i, outer: [], inner: [] });
+      const tagRanges = function (pts, key) {
+        for (let k = 0; k < pts.length; k++) {
+          const c = pts[k].centerIdx;
+          if (c === undefined || !wallSections[c]) continue;
+          const list = wallSections[c][key];
+          if (list.length === 0 || list[list.length - 1][1] !== k - 1) list.push([k, k]);
+          else list[list.length - 1][1] = k;
+        }
+      };
+      tagRanges(outerPoints, 'outer');
+      tagRanges(innerPoints, 'inner');
       const roadWidths = measureRoadWidths(centerPoints, outerPoints, innerPoints);
 
       const lastSegmentIdx = centerPoints.length - 2;
@@ -1143,6 +1196,7 @@
         bounds: bounds,
         startLine: startLine,
         bushes: bushes,
+        wallSections: wallSections,
         maxRoadWidth: roadWidths.maxRoadWidth,
         minRoadWidth: roadWidths.minRoadWidth,
         avgRoadWidth: roadWidths.avgRoadWidth,
