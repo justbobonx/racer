@@ -1,0 +1,900 @@
+class Car {
+  constructor(name, x, y, color ) {
+    this.name=name;
+    this.x = x;
+    this.y = y;
+    this.width = 16;
+    this.height = 9;
+    this.currentSpeed = 0;    
+    this.maxSpeed = 400;
+    this.angle = PI / 2;
+    this.bodyAngle = this.angle;
+    this.velocityAngle = this.angle;
+    
+    this.driver=null;
+    
+    this.grip=1;
+    this.wasBrakeDrifting = false;
+    this.brakeRegripTimer = 0;
+    
+    this.steeringAngle = 0;
+    this.steerRange = PI * 0.2;
+    
+    this.baseAcceleration = 120;
+    //accel profile, 0 -> mid points -> 1
+    this.phasePoints = [0  , 0.1, 0.3, 0.8, .95, 1.0];
+    this.phaseMods =   [1.8, 1.4, 1.0, 0.6, 0.2, .05];
+    this.accelleration = 0;
+    this.maxAccleleration = this.baseAcceleration*this.phaseMods[0];
+    
+    this.baseBraking = 300;
+    this.gas = 0;
+    this.brake = 0;
+    
+    this.maxHealth = 6;
+    this.health = this.maxHealth;
+    this.safeTime = 0;
+    this.lastHitTime = 0;
+    
+    this.color = color;
+    this.bodyColor = adjustRGBA(color, 0.35);
+    
+    this.dead = false;
+    this.crashReason = null;
+    
+    this.lapCount = -1;    
+    this.segmentNum = 0;
+    this.progressInSegment = 0;
+    this.prevSegmentNum = -1;
+    
+    this.lapTimes = [];
+    this.lastLapStart = null;
+    this.isPlayerControlled = false;
+    
+    this.lastCloudSpawn = 0;
+    this.cloudSpawnInterval = .2;
+    
+    this.lastSparkSpawn = 0;
+    this.sparkSpawnInterval = 0.05;
+
+    this.coastDelay = 0.4;
+    this.lastGasTime = 0;
+    
+    this.maxAmmo = 30;
+    this.ammo = this.maxAmmo;
+    
+    this.maxBombs = 3;
+    this.bombs = this.maxBombs;
+    
+    this.lastBulletSpawn = 0;
+    this.bulletSpawnInterval = 0.1;
+    this.bulletSpeed = 400;
+    this.lastBulletSide = 1;
+    
+    this.engineSound=null;
+    this.engineBase = 60+Math.random()*8;
+    this.engineFreq = this.engineBase;
+    this.engineFreqMax = this.engineBase + this.maxSpeed/3 + (this.maxSpeed/3*1);
+    
+    this.soundPan=0;
+    this.soundGain=0;
+  }
+
+  setGas(gas) {
+    if (gameState !== 'running') {
+      this.gas = 0;
+      return;
+    }
+    this.gas = clamp(gas, 0, 1);
+    if (this.gas > 0) {
+      this.lastGasTime = gameElapsedTime;
+    }
+  }
+
+  setBrake(brake) {
+    if (gameState !== 'running') {
+      this.brake = 0;
+      return;
+    }
+    this.brake = clamp(brake, 0, 1);
+  }
+
+  setSteering(steering) {
+    if (gameState !== 'running') {
+      this.steering = 0;
+      return;
+    }
+    this.steeringAngle = clamp(steering, -1, 1) * this.steerRange;
+  }
+  
+  adjustHealth(amount,safeTime){    
+    if (gameElapsedTime < this.lastHitTime + this.safeTime) {  return false;  }
+    
+    this.health = clamp( this.health+amount, 0, this.maxHealth );
+    
+    if (amount < 0 && safeTime!=undefined) {
+      this.lastHitTime = gameElapsedTime;
+      this.safeTime = safeTime;
+    }
+    
+    return true;
+  }  
+  
+  startEngineSound() {
+    if (!sound) return;
+    this.engineSound  = sound.startNote(this.name+"_engine",{
+      frequency: this.engineBase,
+      length: 0,
+      volume: .4,
+      noUpdate: true
+    });
+    
+    this.engineSound.osc2 = sound.audioCtx.createOscillator();
+    this.engineSound.osc2.type = 'sawtooth'; 
+    this.engineSound.osc2.frequency.value = this.engineBase*.5;
+
+    this.engineSound.osc2to1gain = sound.audioCtx.createGain();
+    this.engineSound.osc2to1gain.gain.value = this.engineBase;    
+    
+    //engineSound.panner.disconnect(gainNode);
+    this.engineSound.osc2.connect(this.engineSound.osc2to1gain);
+    this.engineSound.osc2to1gain.connect(this.engineSound.oscillator.frequency);
+
+    
+    this.engineSound.osc2.start(); 
+    sound.setNote(this.engineSound.name, this.engineBase, .8 );
+    
+    this.startBrakeSound();
+  }
+  
+  updateEngine(){    
+    if (!sound || !this.engineSound || !this.brakeSound) return;
+    const dx = this.x - camera.x;
+    const dy = this.y - camera.y;  
+    const distance = Math.hypot(dx, dy);
+    const referenceDistance = 200;
+    this.soundPan = clamp( dx / referenceDistance, -.6, .6);
+    this.soundGain = clamp( 1 - Math.abs(distance / referenceDistance)**1.5, 0, .8);
+     
+    const currentTime = sound.audioCtx.currentTime;
+    this.engineFreq = this.engineBase + this.currentSpeed/3 + (this.currentSpeed/3*this.gas);
+    
+    this.engineSound.osc2.frequency.setValueAtTime(this.engineFreq*.25, currentTime);
+    this.engineSound.osc2to1gain.gain.setValueAtTime(this.engineFreq*.5, currentTime);    
+    this.engineSound.oscillator.frequency.setValueAtTime(this.engineFreq-Math.random()*2, currentTime);    
+    
+    this.engineSound.panner.pan.setValueAtTime(this.soundPan, currentTime);
+    this.engineSound.volume.gain.setValueAtTime(this.soundGain, currentTime);
+    
+    this.brakeSound.panner.pan.setValueAtTime(this.soundPan, currentTime);
+  }
+  
+  stopEngineSound() {   
+    if (!sound) return;
+    if (this.engineSound) sound.stopNote(this.engineSound.name);  
+    if (this.brakeSound) sound.stopNote(this.brakeSound.name);  
+    this.engineSound = null;
+    this.brakeSound = null;
+  }  
+  
+  startBrakeSound() {
+    if (!sound) return;
+    this.brakeSound  = sound.startNote(this.name+"_brakes",{
+      frequency: 900,
+      type: 'square',
+      length: 0,
+      volume: 0,
+      noUpdate: true
+    });
+    
+    this.brakeSound.osc2 = sound.audioCtx.createOscillator();
+    this.brakeSound.osc2.type = 'sine'; 
+    this.brakeSound.osc2.frequency.value = .01+rando()*.005;
+
+    this.brakeSound.osc2to1gain = sound.audioCtx.createGain();
+    this.brakeSound.osc2to1gain.gain.value = 100;    
+    
+    //brakeSound.panner.disconnect(gainNode);
+    this.brakeSound.osc2.connect(this.brakeSound.osc2to1gain);
+    this.brakeSound.osc2to1gain.connect(this.brakeSound.oscillator.frequency);
+    
+    this.brakeSound.osc2.start(); 
+  }  
+  
+  getAcceleration( currentSpeed, baseacc ) {
+    const speedFraction = currentSpeed / this.maxSpeed;
+    
+    // Find the current phase
+    for (let i = 0; i < this.phasePoints.length - 1; i++) {
+      const startPoint = this.phasePoints[i];
+      const endPoint = this.phasePoints[i + 1];
+      const startMod = this.phaseMods[i];
+      const endMod = this.phaseMods[i + 1];
+      
+      if (speedFraction >= startPoint && speedFraction <= endPoint) {
+        // Linear interpolation between startMod and endMod
+        const t = (speedFraction - startPoint) / (endPoint - startPoint);
+        const accel = baseacc * (startMod + (endMod - startMod) * t);
+        return Math.max(0, accel); // Ensure acceleration doesn’t go negative
+      }
+    }
+    //no accel at top speed
+    return 0;
+  }
+
+  getGrip(speed, brake, steer, gas = 1) {
+    let speedFactor = speed / this.maxSpeed;
+    let brakeFactor = brake;
+    let steerFactor = Math.abs(steer) / this.steerRange;
+   
+    speedFactor = (speedFactor > .7 && gas >= .5) ? speedFactor : 0;
+    brakeFactor = brakeFactor > .5 ? brakeFactor : 0;
+
+    const grip = 1 - steerFactor * (speedFactor + brakeFactor);        
+
+    return clamp(grip, 0, 1); // Ensure grip stays between 0 and 1
+  }
+
+  update(deltaTimeSeconds) {
+    if (gameState !== 'running') return;
+
+    let lastSpeed=this.currentSpeed;   
+   
+    //steer
+    if (this.brake > 0.5) {
+      this.wasBrakeDrifting = true;
+      this.brakeRegripTimer = 0;
+    } else if (this.wasBrakeDrifting) {
+      this.wasBrakeDrifting = false;
+      this.brakeRegripTimer = 0.2;
+    }
+
+    // --- Unified turn capacity + drift ---
+    // Tires can only deliver so much turn; that capacity drops with speed.
+    // Asking for more than capacity while on gas (or hard brake) overflows into
+    // body rotation = drift. Off gas you just get the capped turn, no drift.
+    const TURN_CAP_START = 0.55; // fraction of maxSpeed where turn capacity starts dropping
+    const TURN_CAP_FLOOR = 0.25; // turn capacity left at maxSpeed
+    const DRIFT_START = 0.70;    // fraction of maxSpeed where drift (grip loss) begins to ease in
+    const DRIFT_FULL = 0.80;     // fraction of maxSpeed where drift is fully available
+    const speedFrac = clamp(this.currentSpeed / this.maxSpeed, 0, 1);
+    const capT = clamp((speedFrac - TURN_CAP_START) / (1 - TURN_CAP_START), 0, 1);
+    const availTurn = 1 - (1 - TURN_CAP_FLOOR) * capT;               // 0..1 tire capacity
+    const askedTurn = Math.abs(this.steeringAngle) / this.steerRange; // 0..1 steering demand
+    const hardBrake = this.brake > 0.5 ? this.brake : 0;
+    const canDrift = this.gas >= 0.5 || hardBrake > 0;
+
+    if (this.brakeRegripTimer > 0) {
+      this.brakeRegripTimer = Math.max(0, this.brakeRegripTimer - deltaTimeSeconds);
+      this.grip = 1;
+    } else if (canDrift) {
+      // grip fades smoothly from 1 (at capacity) to 0 (full steer past capacity)
+      const driftRamp = clamp((speedFrac - DRIFT_START) / (DRIFT_FULL - DRIFT_START), 0, 1);
+      const overshoot = askedTurn > availTurn ? driftRamp * (askedTurn - availTurn) / Math.max(0.0001, 1 - availTurn) : 0;
+      this.grip = clamp(1 - overshoot - askedTurn * hardBrake, 0, 1);
+    } else {
+      this.grip = 1;
+    }
+    
+    if (Math.abs(this.steeringAngle) > 0.01) {
+      const slowTurnAdj = Math.min(1, this.currentSpeed / 100);
+      const adiff = angleDiff(this.angle + this.steeringAngle, this.angle);
+      const fullStep = (PI2 * 0.35) * slowTurnAdj * deltaTimeSeconds;
+
+      // Turn rate scales with the steering asked for, up to what the tires can give.
+      // Asking for full capacity (or more) gives the full available rate.
+      const steerScale = Math.min(1, askedTurn / availTurn);
+
+      // Heading (tires) turns at most at capacity, and less as grip is lost
+      const turnStep = fullStep * availTurn * this.grip * steerScale;
+      this.angle += Math.sign(adiff) * Math.min(Math.abs(adiff), turnStep);
+      this.angle = (this.angle + PI2) % (PI2);
+
+      // Body: blends from the capped heading rate (grip 1, no drift) to the full
+      // asked rate (grip 0, full drift). Overflow past the heading = drift.
+      const adiffMod = 1-Math.abs(angleDiff(this.angle, this.bodyAngle) / PI);
+      const capStep = fullStep * availTurn * steerScale;
+      const bodyStep = capStep + (fullStep * adiffMod - capStep) * (1 - this.grip);
+      this.bodyAngle += Math.sign(adiff) * Math.min(Math.abs(adiff), bodyStep);
+      this.bodyAngle = (this.bodyAngle + PI2) % (PI2);
+    }
+    if( this.grip>.95){
+      //car regrips; lifting off gas, releasing brake, or slowing down earns full momentum redirect
+      const aDiff = angleDiff(this.bodyAngle, this.angle);
+      if (Math.abs(aDiff) > 0.001) {
+        const earnedHookup = this.gas < 0.5 || this.brakeRegripTimer > 0 || this.currentSpeed <= 0.7 * this.maxSpeed;
+        const gripRate = (earnedHookup ? 5 : 2.5) * deltaTimeSeconds;
+        const step = Math.sign(aDiff) * Math.min(Math.abs(aDiff), gripRate);
+        this.angle = (this.angle + step + PI2) % (PI2);
+        if (earnedHookup) {
+          this.velocityAngle = (this.velocityAngle + step + PI2) % (PI2);
+        }
+        if (Math.abs(aDiff) <= gripRate) {
+          this.brakeRegripTimer = 0;
+        }
+      } else {
+        this.brakeRegripTimer = 0;
+      }
+    }
+ 
+    let { parax, perpy } = toComponents(this.currentSpeed, this.velocityAngle, this.angle);
+    
+    //side friction decel
+    perpy *= Math.max(0, 1 - this.grip * 20 * deltaTimeSeconds);    
+
+    // brakes decel to parax only
+    if (this.brake > 0 ) {
+      const decel = -this.baseBraking * this.brake * deltaTimeSeconds;
+      parax = Math.max(0, parax + decel); // Decel is negative, reduce parax
+    }else
+    //coast decel
+    if (this.gas === 0 && (gameElapsedTime - this.lastGasTime) >= this.coastDelay) {
+      parax = Math.max(0, parax - 80 * deltaTimeSeconds);
+    }else
+    //also coast from higher than max speeds
+    if ( this.currentSpeed > this.maxSpeed ) {
+      parax = Math.max(this.maxSpeed, parax - 80 * deltaTimeSeconds);
+    }
+
+    //add accel to parax
+    if (this.gas > 0) {
+      this.accelleration = this.getAcceleration(this.currentSpeed, this.baseAcceleration * this.gas);
+      this.lastGasTime = gameElapsedTime;
+      parax += this.accelleration * deltaTimeSeconds;
+    }else{
+      this.accelleration=0;
+    }
+
+    // new speed and velocity angle
+    const result = fromComponents(parax, perpy, this.angle);
+    this.currentSpeed = result.speed;
+    this.velocityAngle = result.speed > 0 ? result.angle : this.angle; // Preserve angle at 0 speed    
+    
+    this.spawnTireMark(deltaTimeSeconds);    
+    this.spawnCloud(deltaTimeSeconds);    
+    this.spawnSparks(deltaTimeSeconds);
+
+    let dx = Math.cos(this.velocityAngle) * this.currentSpeed * deltaTimeSeconds;
+    let dy = Math.sin(this.velocityAngle) * this.currentSpeed * deltaTimeSeconds;
+    let newX = this.x + dx;
+    let newY = this.y + dy;
+
+    // Wall collisions
+    const newCorners = getRectCornersFromCenter(newX, newY, this.width, this.height, this.angle);
+    const wallHit = this.checkWallCollision(newX, newY, newCorners);
+    if (wallHit !== null) {          
+      // Calculate reflection angle
+      const deflectionAngle = angleDiff(wallHit.wallAngle, this.angle);
+      const reflectionAngle = this.angle+deflectionAngle*2;        
+   
+      // Speed reduction based on cosine of half the deflection angle        
+      const speedRetention = Math.abs(Math.cos(deflectionAngle));
+      this.currentSpeed *= .8*speedRetention**2;
+      this.currentSpeed = Math.max(0, this.currentSpeed); // Prevent negative speed
+      
+      
+      const angleThreshold = PI / 6 - (PI / 6 - PI / 12) * clamp((this.currentSpeed - 100) / (this.maxSpeed - 100), 0, 1);  
+  
+      // Lose health if impact angle is significant and speed is high
+      if (Math.abs(deflectionAngle) > angleThreshold && this.currentSpeed > 100) {
+        this.adjustHealth(-2, .5);
+        
+        fgEffects.push(new Explosion(
+          wallHit.hitX, wallHit.hitY,
+          wallHit.wallAngle + PI + (Math.random() - 0.5) * PI / 2,
+          0.9 + Math.random() * 0.4
+        ));
+      }else{
+        fgEffects.push(new Explosion(
+          wallHit.hitX, wallHit.hitY,
+          wallHit.wallAngle + PI + (Math.random() - 0.5) * PI / 2,
+          0.6 + Math.random() * 0.3,
+          '#aaaaaa',
+          '#cccccc'
+        ));        
+      }
+      
+      // Apply bounce angle
+      this.angle = this.bodyAngle = reflectionAngle;
+
+      dx = Math.cos(this.angle) * this.currentSpeed * deltaTimeSeconds;
+      dy = Math.sin(this.angle) * this.currentSpeed * deltaTimeSeconds;
+      newX = this.x + dx;
+      newY = this.y + dy;       
+      
+      // if car still stuck, blow it up
+      let adjustedCorners = getRectCornersFromCenter(newX, newY, this.width, this.height, this.angle);
+      if( this.checkWallCollision(newX, newY, adjustedCorners) ){
+        this.kill(wallHit.reason);
+        return;
+      }
+    }
+
+    // Update corners after potential wall bounce
+    const thisCorners = getRectCornersFromCenter(newX, newY, this.width, this.height, this.angle);
+    
+    // Car-to-car collisions
+    for (let other of cars) {
+      if (other === this || other.dead) continue;
+      const otherCorners = getRectCornersFromCenter(other.x, other.y, other.width, other.height, other.angle);
+      const hit = rectRectIntersect(thisCorners, otherCorners);
+      if (hit) {
+        const { closingSpeed, angle: collisionAngle } = calculateClosingSpeedAndAngle(this, other);
+        
+        if (Math.abs(closingSpeed) > 80){
+          this.adjustHealth(-1,1);
+          other.adjustHealth(-1,1);
+
+          fgEffects.push(new Explosion(
+            hit.x, hit.y,
+            collisionAngle + (Math.random() - 0.5) * PI / 2,
+            0.8 + Math.random() * 0.4
+          ));          
+
+          if (this.health <= 0) {
+            this.kill('Collision');
+          }
+          if (other.health <= 0) {
+            other.kill('Collision');
+          }
+        }else{
+          
+          fgEffects.push(new Explosion(
+            hit.x, hit.y,
+            collisionAngle + (Math.random() - 0.5) * PI / 2,
+            0.6 + Math.random() * 0.3,
+            '#aaaaaa',
+            '#cccccc'
+          ));
+
+        }        
+
+        const pushStep = 2;
+        newX -= Math.cos(collisionAngle) * pushStep;
+        newY -= Math.sin(collisionAngle) * pushStep;
+        other.x += Math.cos(collisionAngle) * pushStep;
+        other.y += Math.sin(collisionAngle) * pushStep;
+
+        // Speed adjustment based on closing speed with a minimum bump
+        const baseSpeedAdjustment = clamp(Math.abs(closingSpeed) * 0.2, 1, 10);
+        this.currentSpeed -= baseSpeedAdjustment * Math.cos(collisionAngle);
+        this.currentSpeed = Math.max(0, this.currentSpeed); // Prevent negative speed
+        other.currentSpeed -= baseSpeedAdjustment * Math.cos(collisionAngle + PI);
+        other.currentSpeed = Math.max(0, other.currentSpeed);
+
+        // Angle adjustment for deflection
+        const angleDiffThis = angleDiff(collisionAngle + PI, this.angle);
+        const angleDiffOther = angleDiff(collisionAngle, other.angle);
+        this.angle += angleDiffThis/8;
+        this.angle = (this.angle + 2 * PI) % (2 * PI);
+        this.bodyAngle = this.angle;
+        other.angle += angleDiffOther/8;
+        other.angle = (other.angle + 2 * PI) % (2 * PI);
+        other.bodyAngle = other.angle;
+      }
+    }
+
+    this.x = newX;
+    this.y = newY;
+    
+    // Check collisions with foreground and background objects
+    for (let objList of [fgObjects, bgObjects]) {
+      for (let i = objList.length - 1; i >= 0; i--) {
+        const obj = objList[i];
+       
+        if (obj instanceof Bullet) {
+          const bullet = obj;
+          if (bullet.owner !== this && bullet.checkCollision(this)) {            
+            this.adjustHealth(-1);
+           
+            const bulletVelo = Math.hypot(bullet.velocityX, bullet.velocityY); 
+            ({ speed: this.currentSpeed, angle: this.velocityAngle } = adjustVelocity(
+              this.currentSpeed,
+              this.velocityAngle,
+              bulletVelo * 0.1,
+              bullet.angle
+            ));
+            
+            fgEffects.push(new Explosion(
+              bullet.x, bullet.y,
+              bullet.angle + (Math.random() - 0.5) * PI / 2,
+              0.5 + Math.random() * 0.3
+            ));
+            
+            if (this.health <= 0 && !this.dead) {
+              this.kill('Shot');
+            }        
+            // Remove bullet on hit
+            fgObjects.splice(fgObjects.indexOf(bullet), 1);
+            i--;
+          }        
+        }
+        else
+        if (obj instanceof Boomer) {
+          const boomer = obj;
+          if (boomer.owner !== this && boomer.checkCollision(this)) { 
+            // Calculate knockback direction from Boomer center
+            const dx = this.x - boomer.x;
+            const dy = this.y - boomer.y;
+            const knockbackAngle = Math.atan2(dy, dx);            
+
+            // Apply knockback using adjustVelocity
+            ({ speed: this.currentSpeed, angle: this.velocityAngle } = adjustVelocity(
+              this.currentSpeed,
+              this.velocityAngle,
+              80*boomer.opacity,  //hurts less later in the explosion
+              knockbackAngle
+            ));
+
+            // Reduce health
+            this.adjustHealth(-1,1);
+            
+            if (this.health <= 0 && !this.dead) {
+              this.kill('Boomer');
+            }
+
+            fgEffects.push(new Explosion(
+              this.x, this.y,
+              knockbackAngle + (Math.random() - 0.5) * PI / 2,
+              0.5 + Math.random() * 0.3
+            ));
+          }
+        } else
+        if (obj instanceof PickupItem) {
+          const pickup = obj;
+          if (pickup.checkCollision(this)) {
+            pickup.applyEffect(this);
+            bgObjects.splice(i, 1);
+            i--;
+          }
+        }
+      }
+    }
+
+    //check if dead
+    if (this.health <= 0 && !this.dead) {
+      this.kill('health');
+    }
+    
+    if ( !this.dead && gameState === 'running') {
+      this.updateEngine();
+    }
+  }      
+
+  draw(v, lineScale = 1) {
+    if (this.dead) {
+      // tbd
+    } else {
+      const lw = 1 * lineScale;
+      const carShadow = {
+        color: '#000000aa',
+        blur: 2,
+        offsetX: 2 / lineScale,
+        offsetY: 2 / lineScale,
+        screenSpace: true
+      };
+
+      const rearHeight = this.height + 2;
+      const frontHeight = this.height;
+      const halfWidth = this.width / 2;
+
+      const corners = [
+        { x: this.x - Math.cos(this.bodyAngle) * halfWidth - Math.sin(this.bodyAngle) * (rearHeight / 2),
+          y: this.y - Math.sin(this.bodyAngle) * halfWidth + Math.cos(this.bodyAngle) * (rearHeight / 2) },
+        { x: this.x + Math.cos(this.bodyAngle) * halfWidth - Math.sin(this.bodyAngle) * (frontHeight / 2),
+          y: this.y + Math.sin(this.bodyAngle) * halfWidth + Math.cos(this.bodyAngle) * (frontHeight / 2) },
+        { x: this.x + Math.cos(this.bodyAngle) * halfWidth + Math.sin(this.bodyAngle) * (frontHeight / 2),
+          y: this.y + Math.sin(this.bodyAngle) * halfWidth - Math.cos(this.bodyAngle) * (frontHeight / 2) },
+        { x: this.x - Math.cos(this.bodyAngle) * halfWidth + Math.sin(this.bodyAngle) * (rearHeight / 2),
+          y: this.y - Math.sin(this.bodyAngle) * halfWidth - Math.cos(this.bodyAngle) * (rearHeight / 2) }
+      ];
+
+      const tireWidth = 6;
+      const tireHeight = 3;
+      const tireOffsetX = this.width / 2 - tireWidth / 2 - 1;
+      const tireOffsetY = this.height / 2 + tireHeight / 2;
+      const cornerRadius = 1;
+
+      v.save();
+      v.translate(this.x, this.y);
+      v.rotate(this.bodyAngle);
+
+      const tirePositions = [
+        { x: tireOffsetX, y: tireOffsetY, isFront: true },
+        { x: tireOffsetX, y: -tireOffsetY, isFront: true },
+        { x: -tireOffsetX, y: tireOffsetY, isFront: false },
+        { x: -tireOffsetX, y: -tireOffsetY, isFront: false }
+      ];
+
+      tirePositions.forEach(tire => {
+        v.save();
+        v.translate(tire.x, tire.y);
+        if (tire.isFront) {
+          v.rotate(this.steeringAngle);
+        }
+        v.fillRoundedRect(-tireWidth / 2, -tireHeight / 2, tireWidth, tireHeight, cornerRadius, '#000000', { shadow: carShadow });
+        v.strokeRoundedRect(-tireWidth / 2, -tireHeight / 2, tireWidth, tireHeight, cornerRadius, '#999999', lw);
+        v.restore();
+      });
+
+      v.restore();
+
+      // Body
+      v.fillConvexPolygon(corners, this.bodyColor, { shadow: carShadow });
+      v.strokePolyline(corners, this.color, lw, { closed: true, join: 'miter' });
+
+      // Roof
+      const squareHeight = this.height - 3;
+      const squareWidth = squareHeight - 2;
+      v.save();
+      v.translate(this.x, this.y);
+      v.rotate(this.bodyAngle);
+      v.fillRect(-squareWidth / 2, -squareHeight / 2, squareWidth, squareHeight, this.bodyColor, { shadow: carShadow });
+      v.strokeRect(-squareWidth / 2, -squareHeight / 2, squareWidth, squareHeight, this.color, lw);
+      v.restore();
+
+      // Fin
+      const finHeight = this.height + 3;
+      const finWidth = finHeight * 0.3;
+      const finOffsetX = -this.width * 0.6 + finWidth / 2;
+      v.save();
+      v.translate(this.x, this.y);
+      v.rotate(this.bodyAngle);
+      v.translate(finOffsetX, 0);
+      v.fillRect(-finWidth / 2, -finHeight / 2, finWidth, finHeight, this.bodyColor, { shadow: carShadow });
+      v.strokeRect(-finWidth / 2, -finHeight / 2, finWidth, finHeight, this.color, lw);
+      v.restore();
+    }
+  }
+
+  drawVelocityLine(v) {
+    if (this.dead) return;
+    const endX = this.x + Math.cos(this.velocityAngle) * 20;
+    const endY = this.y + Math.sin(this.velocityAngle) * 20;
+    v.line(this.x, this.y, endX, endY, this.color + '99', 3);
+  }
+ 
+  checkWallCollision(newX, newY, corners) {
+    for (let i = 0; i < outerPoints.length - 1; i++) {
+      const hit = lineRectIntersect(
+        outerPoints[i].x, outerPoints[i].y,
+        outerPoints[i + 1].x, outerPoints[i + 1].y,
+        corners
+      );
+      if (hit) {
+        return { 
+          hitX: hit.x, 
+          hitY: hit.y, 
+          reason: 'Outer Wall',
+          wallAngle: outerPoints[i].angleToNext
+        };
+      }
+    }
+    for (let i = 0; i < innerPoints.length - 1; i++) {
+      const hit = lineRectIntersect(
+        innerPoints[i].x, innerPoints[i].y,
+        innerPoints[i + 1].x, innerPoints[i + 1].y,
+        corners
+      );
+      if (hit) {
+        return { 
+          hitX: hit.x, 
+          hitY: hit.y, 
+          reason: 'Inner Wall',
+          wallAngle: innerPoints[i].angleToNext
+        };
+      }
+    }
+    return null;
+  }
+
+  spawnCloud(deltaTimeSeconds) {
+    if( this.accelleration<=1){ return; }
+    let interval = Math.max( this.cloudSpawnInterval / this.accelleration, .1 );
+    
+    // Check if it's time to spawn a new cloud        
+    if (gameElapsedTime - this.lastCloudSpawn >= interval) {
+      // Spawn cloud at car's rear
+      const rearOffset = -this.width / 2;
+      const cloudX = this.x + Math.cos(this.angle) * rearOffset;
+      const cloudY = this.y + Math.sin(this.angle) * rearOffset;
+      
+      bgEffects.push(new Cloud(cloudX, cloudY, this.angle, performance.now()));
+      this.lastCloudSpawn = gameElapsedTime;
+    }
+  }
+
+  spawnTireMark(deltaTimeSeconds) {
+    const frontOffset = this.width / 2;
+    const rearOffset = -this.width / 2;
+    const tireOffsetY = this.height / 2;
+    const width = 4;
+
+    const isDrifting = this.grip < 0.95 && this.currentSpeed > 30 && Math.abs(this.steeringAngle) > 0.05;
+    const isBrakingHard = this.currentSpeed > 120 && this.brake > 0.4;
+
+    const markLength = this.currentSpeed * deltaTimeSeconds;
+
+    const drawTireMark = (x, y, angle, opacity) => {
+      if (!trackMarksLayer) return;
+      trackMarksLayer.stamp(() => {
+        vgl.translate(x, y);
+        vgl.rotate(angle);
+        vgl.fillRect(-markLength / 2, -width / 2, markLength, width, `rgba(30, 30, 30, ${opacity})`);
+      });
+    };
+
+    if (isDrifting) {
+      const driftAngleDiff = Math.abs(angleDiff(this.angle, this.bodyAngle));
+      const driftFactor = Math.min(1, driftAngleDiff / PI / 2);
+      const markOpacity = clamp(.05+driftFactor * 0.45, 0.2, 0.5);
+
+      const frontTireAngle = this.angle + this.steeringAngle;
+
+      const leftFrontX = this.x + Math.cos(this.angle) * frontOffset - Math.sin(this.angle) * tireOffsetY;
+      const leftFrontY = this.y + Math.sin(this.angle) * frontOffset + Math.cos(this.angle) * tireOffsetY;
+      drawTireMark(leftFrontX, leftFrontY, frontTireAngle, markOpacity);
+
+      const rightFrontX = this.x + Math.cos(this.angle) * frontOffset + Math.sin(this.angle) * tireOffsetY;
+      const rightFrontY = this.y + Math.sin(this.angle) * frontOffset - Math.cos(this.angle) * tireOffsetY;
+      drawTireMark(rightFrontX, rightFrontY, frontTireAngle, markOpacity);
+    }
+
+    if (isBrakingHard) {
+      const markOpacity = clamp(this.brake * 0.5, 0.1, 0.5);
+
+      const leftRearX = this.x + Math.cos(this.angle) * rearOffset - Math.sin(this.angle) * tireOffsetY;
+      const leftRearY = this.y + Math.sin(this.angle) * rearOffset + Math.cos(this.angle) * tireOffsetY;
+      drawTireMark(leftRearX, leftRearY, this.angle, markOpacity);
+
+      const rightRearX = this.x + Math.cos(this.angle) * rearOffset + Math.sin(this.angle) * tireOffsetY;
+      const rightRearY = this.y + Math.sin(this.angle) * rearOffset - Math.cos(this.angle) * tireOffsetY;
+      drawTireMark(rightRearX, rightRearY, this.angle, markOpacity);
+      
+      if (sound && this.brakeSound) this.brakeSound.volume.gain.setValueAtTime(this.soundGain*markOpacity, sound.audioCtx.currentTime);
+    }else{
+      if (sound && this.brakeSound) this.brakeSound.volume.gain.setValueAtTime(0, sound.audioCtx.currentTime);
+    }
+  }
+  
+  spawnSparks(deltaTimeSeconds) {
+    if (this.dead) return;
+
+    const isSlipping = this.grip < 0.7 && Math.abs(this.steeringAngle) > 0.05 && this.currentSpeed > 50;
+    
+    if (isSlipping && gameElapsedTime - this.lastSparkSpawn >= this.sparkSpawnInterval) {
+      const frontOffset = this.width / 2; // Front of the car
+      const tireOffsetY = this.height / 2;
+
+      // Calculate velocity to lead the car
+      const leadFactor = .5
+      const leadX = Math.cos(this.angle) * this.currentSpeed * deltaTimeSeconds * leadFactor;
+      const leadY = Math.sin(this.angle) * this.currentSpeed * deltaTimeSeconds * leadFactor;
+
+      // Determine which front corner is on the outside of the turn
+      let baseSparkX, baseSparkY;
+      if (this.steeringAngle < 0) {                  
+        baseSparkX = this.x + Math.cos(this.angle) * frontOffset - Math.sin(this.angle) * tireOffsetY;
+        baseSparkY = this.y + Math.sin(this.angle) * frontOffset + Math.cos(this.angle) * tireOffsetY;
+      } else {
+        baseSparkX = this.x + Math.cos(this.angle) * frontOffset + Math.sin(this.angle) * tireOffsetY;
+        baseSparkY = this.y + Math.sin(this.angle) * frontOffset - Math.cos(this.angle) * tireOffsetY;
+      }
+      
+      const sparkX = baseSparkX + leadX;
+      const sparkY = baseSparkY + leadY;
+               
+      const gripFactor = (0.7 - this.grip) / 0.6;
+      if (Math.random()<  0.1 + 0.9 * gripFactor) {
+        fgEffects.push(new Spark(sparkX, sparkY, this.angle + PI, this.currentSpeed * 0.15, gameElapsedTime));            
+      }
+      this.lastSparkSpawn = gameElapsedTime;
+    }
+  }        
+
+  fireBullet(fireAngle) {
+    if (gameElapsedTime - this.lastBulletSpawn < this.bulletSpawnInterval || gameState !== 'running'){  return;  }
+      
+    if( this.ammo<1 ){ return; }
+    
+    this.ammo--;
+
+    const frontOffset = this.width / 2 + 2;
+    const sideOffset = 4;
+    
+    fireAngle = (fireAngle + camera.rot) % PI2;
+    
+    const baseX = this.x + Math.cos(fireAngle) * frontOffset;
+    const baseY = this.y + Math.sin(fireAngle) * frontOffset;
+    
+    const perpAngle = fireAngle + PI / 2;      
+    const bulletX = baseX + Math.cos(perpAngle) * sideOffset * this.lastBulletSide;
+    const bulletY = baseY + Math.sin(perpAngle) * sideOffset * this.lastBulletSide;
+    
+    fgObjects.push(new Bullet(bulletX, bulletY, fireAngle, this.bulletSpeed, this));
+    this.lastBulletSpawn = gameElapsedTime;
+    
+    // Toggle the side for next shot
+    this.lastBulletSide *= -1;
+    
+    if (sound) sound.startNote('car bullet',{
+      type: "triangle",
+      frequency: 600+Math.random()*10+this.lastBulletSide*10,
+      targetFrequency: 20+Math.random()*10+this.lastBulletSide*10,
+      length: .25,
+      volume: .9+Math.random()*.1,
+      targetVolume: 0,
+      glideTime: .3,
+    });
+
+  }
+
+  dropBoomer() {
+    bgObjects.push(new Boomer(this.x, this.y, this));
+    this.bombs--;
+        
+    if (sound) sound.startNote('car boomer',{
+      type: "square",
+      frequency: 200+Math.random()*10,
+      targetFrequency: 20+Math.random()*10+this.lastBulletSide*10,
+      length: .3,
+      volume: .9+Math.random()*.1,
+      targetVolume: 0,
+      glideTime: .3,
+    });
+  }
+  
+  kill(reason) {
+    if (this.dead) return;
+    this.dead = true;
+    this.crashReason = reason;
+    const index = cars.indexOf(this);
+    if (index !== -1) {
+      cars.splice(index, 1);
+      deadCars.push(this);
+      if (index === zoomCari) {
+        if( cars.length > 0 ){
+          zoomCari = cars.findIndex(car => !car.dead, zoomCari % cars.length) % cars.length || 0;
+          camera.setFollowCar( cars[zoomCari] );
+        }else{
+          camera.updateZoomLevel(0);
+        }          
+      }
+    }
+    this.spawnExplosions();
+    
+    this.stopEngineSound();
+  }
+
+  spawnExplosions() {
+    const bgFillColor = adjustRGBA(this.color, 0.0) + '99';
+    const bgLineColor = adjustRGBA(this.color, 0.1) + 'cc';
+
+    if (trackMarksLayer) {
+      trackMarksLayer.stamp(() => {
+        for (let i = 0; i < 6; i++) {
+          const baseAngle = Math.random() * PI2;
+          const angleVariation = (Math.random() - 0.5) * PI;
+          const angle = baseAngle + angleVariation;
+          const baseSize = 1.2 + (Math.random() - 0.5) * 0.4;
+          const offset = 5 * baseSize;
+          const expX = this.x + Math.cos(angle) * offset;
+          const expY = this.y + Math.sin(angle) * offset;
+
+          drawExplosion(vgl, expX, expY, angle, baseSize * 0.8, bgFillColor, bgLineColor);
+
+          for (let j = 0; j < 4; j++) {
+            const fAngle = Math.random() * PI2;
+            const radius = Math.random() * 10 + 5;
+            const fExpX = this.x + Math.cos(fAngle) * radius;
+            const fExpY = this.y + Math.sin(fAngle) * radius;
+            const fBaseSize = 1.0 + Math.random() * 0.6;
+            fgEffects.push(new Explosion(fExpX, fExpY, fAngle, fBaseSize));
+          }
+        }
+      });
+    }
+  }
+  
+}  
+
