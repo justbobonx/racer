@@ -274,6 +274,111 @@ void main() {
 }`;
 
   // Registered shader kinds, keyed by type name, and their listing order.
+  // Alpha-silhouette outer outline pass (traces only outer silhouette of opaque pixels)
+  const OUTLINE_FRAGMENT_SHADER = `#version 300 es
+precision highp float;
+uniform sampler2D uScene;
+uniform float uWidth;
+uniform float uHeight;
+uniform float uMix;
+uniform float uThickness;
+uniform vec3 uColor;
+uniform float uAlpha;
+uniform float uThreshold;
+out vec4 outColor;
+
+void main() {
+  vec2 res = vec2(uWidth, uHeight);
+  vec2 uv = gl_FragCoord.xy / res;
+  vec4 c = texture(uScene, uv);
+
+  if (uMix <= 0.0 || uThickness <= 0.0 || uAlpha <= 0.0 || c.a >= uThreshold) {
+    outColor = c;
+    return;
+  }
+
+  vec2 texel = 1.0 / res;
+  float r = uThickness;
+  float maxA = 0.0;
+
+  // 12-direction ring at full radius
+  const float STEP = 0.5235987756; // 2*PI / 12
+  for (int i = 0; i < 12; i++) {
+    float a = float(i) * STEP;
+    vec2 dir = vec2(cos(a), sin(a));
+    float sa = texture(uScene, uv + dir * r * texel).a;
+    maxA = max(maxA, sa);
+    // Inner sample when thick so outlines have no gaps
+    if (r > 1.5) {
+      float sb = texture(uScene, uv + dir * (r * 0.5) * texel).a;
+      maxA = max(maxA, sb);
+    }
+  }
+
+  float edge = smoothstep(uThreshold - 0.18, uThreshold + 0.02, maxA);
+  float outA = uAlpha * edge * uMix;
+  vec4 outline = vec4(uColor * outA, outA);
+  // Composite existing premultiplied pixel c over the outline
+  outColor = c + outline * (1.0 - c.a);
+}
+`;
+
+  // Multi-pass bloom (glow): extract bright pixels -> separable blur at half & quarter res -> add back
+  const BLOOM_EXTRACT_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uScene;
+uniform vec2 uDstSize;
+uniform float uThreshold;
+out vec4 outColor;
+
+void main() {
+  vec2 uv = gl_FragCoord.xy / uDstSize;
+  vec4 c = texture(uScene, uv);
+  float br = max(c.r, max(c.g, c.b));
+  float w = smoothstep(uThreshold, uThreshold + 0.25, br);
+  outColor = vec4(c.rgb * w, 0.0);
+}
+`;
+
+  const BLOOM_BLUR_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+uniform vec2 uDstSize;
+uniform vec2 uDir;      // (1,0) or (0,1)
+uniform float uRadius;
+out vec4 outColor;
+
+void main() {
+  vec2 uv = gl_FragCoord.xy / uDstSize;
+  vec2 stepUv = (uDir * uRadius) / uDstSize;
+  vec3 sum = texture(uTex, uv).rgb * 0.227027;
+  sum += (texture(uTex, uv + stepUv * 1.0).rgb + texture(uTex, uv - stepUv * 1.0).rgb) * 0.1945946;
+  sum += (texture(uTex, uv + stepUv * 2.0).rgb + texture(uTex, uv - stepUv * 2.0).rgb) * 0.1216216;
+  sum += (texture(uTex, uv + stepUv * 3.0).rgb + texture(uTex, uv - stepUv * 3.0).rgb) * 0.054054;
+  sum += (texture(uTex, uv + stepUv * 4.0).rgb + texture(uTex, uv - stepUv * 4.0).rgb) * 0.016216;
+  outColor = vec4(sum, 0.0);
+}
+`;
+
+  const BLOOM_COMPOSITE_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uScene;
+uniform sampler2D uBloomHalf;
+uniform sampler2D uBloomQuarter;
+uniform vec2 uDstSize;
+uniform float uStrength;
+uniform float uMix;
+out vec4 outColor;
+
+void main() {
+  vec2 uv = gl_FragCoord.xy / uDstSize;
+  vec4 base = texture(uScene, uv);
+  vec3 glow = (texture(uBloomHalf, uv).rgb * 0.55 + texture(uBloomQuarter, uv).rgb * 0.75) * uStrength * uMix;
+  // Keeping alpha = base.a makes premultiplied layer compositing add glow purely additively
+  outColor = vec4(base.rgb + glow, base.a);
+}
+`;
+
   const SHADER_TYPES = {};
   const SHADER_TYPE_ORDER = [];
 
@@ -409,6 +514,46 @@ void main() {
     }
   });
 
+  registerShaderType({
+    type: 'outline',
+    label: 'Outline',
+    fragment: OUTLINE_FRAGMENT_SHADER,
+    uniforms: ['uThickness', 'uColor', 'uAlpha', 'uThreshold'],
+    defaults: {
+      thickness: 1.5,
+      color: '#061208',
+      alpha: 0.85,
+      threshold: 0.75
+    },
+    bind(gl, at, entry, ctx) {
+      const p = entry.params;
+      const dpr = ctx.dpr || 1;
+      const thick = clamp(num(p.thickness, 1.5), 0, 8) * dpr;
+      const col = colorOf(p.color || '#061208');
+      const alpha = clamp(num(p.alpha, 0.85), 0, 1);
+      const thresh = clamp(num(p.threshold, 0.75), 0.05, 0.99);
+      gl.uniform1f(at.uThickness, thick);
+      gl.uniform3f(at.uColor, col[0] / 255, col[1] / 255, col[2] / 255);
+      gl.uniform1f(at.uAlpha, alpha);
+      gl.uniform1f(at.uThreshold, thresh);
+    }
+  });
+
+  registerShaderType({
+    type: 'bloom',
+    label: 'Bloom Glow',
+    fragment: BLOOM_COMPOSITE_FS,
+    uniforms: [],
+    defaults: {
+      strength: 0.9,
+      threshold: 0.55,
+      radius: 2.5
+    },
+    run(shaders, fromTex, destFbo, entry, layerPass, w, h) {
+      return shaders._runBloom(fromTex, destFbo, entry, w, h);
+    }
+  });
+
   const BUILTIN_UNIFORMS = ['uScene', 'uSceneScale', 'uWidth', 'uHeight', 'uMix', 'uLayerPass'];
 
   class VecShaders {
@@ -425,6 +570,8 @@ void main() {
       this._fades = [];
       this._compProg = null;
       this._vao = null;
+      this._bloomProgs = null;
+      this._bloomTargets = null;
       this._enabledByUs = false;
 
       vgl.shaders = this;
@@ -803,12 +950,168 @@ void main() {
       };
     }
 
+    _makeAuxTarget(w, h) {
+      const gl = this.gl;
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      const fbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      return { fbo, tex, w, h };
+    }
+
+    _destroyAuxTargets() {
+      const gl = this.gl;
+      const bt = this._bloomTargets;
+      if (!bt) return;
+      for (const t of [bt.hA, bt.hB, bt.qA, bt.qB]) {
+        if (!t) continue;
+        gl.deleteFramebuffer(t.fbo);
+        gl.deleteTexture(t.tex);
+      }
+      this._bloomTargets = null;
+    }
+
+    _ensureBloom(w, h) {
+      const gl = this.gl;
+      if (!this._bloomProgs) {
+        const pExt = this._link(BLOOM_EXTRACT_FS);
+        const pBlur = this._link(BLOOM_BLUR_FS);
+        const pComp = this._link(BLOOM_COMPOSITE_FS);
+        this._bloomProgs = {
+          ext: {
+            prog: pExt,
+            uScene: gl.getUniformLocation(pExt, 'uScene'),
+            uDstSize: gl.getUniformLocation(pExt, 'uDstSize'),
+            uThreshold: gl.getUniformLocation(pExt, 'uThreshold')
+          },
+          blur: {
+            prog: pBlur,
+            uTex: gl.getUniformLocation(pBlur, 'uTex'),
+            uDstSize: gl.getUniformLocation(pBlur, 'uDstSize'),
+            uDir: gl.getUniformLocation(pBlur, 'uDir'),
+            uRadius: gl.getUniformLocation(pBlur, 'uRadius')
+          },
+          comp: {
+            prog: pComp,
+            uScene: gl.getUniformLocation(pComp, 'uScene'),
+            uBloomHalf: gl.getUniformLocation(pComp, 'uBloomHalf'),
+            uBloomQuarter: gl.getUniformLocation(pComp, 'uBloomQuarter'),
+            uDstSize: gl.getUniformLocation(pComp, 'uDstSize'),
+            uStrength: gl.getUniformLocation(pComp, 'uStrength'),
+            uMix: gl.getUniformLocation(pComp, 'uMix')
+          }
+        };
+      }
+      const hw = Math.max(1, Math.floor(w / 2));
+      const hh = Math.max(1, Math.floor(h / 2));
+      const qw = Math.max(1, Math.floor(w / 4));
+      const qh = Math.max(1, Math.floor(h / 4));
+      if (!this._bloomTargets || this._bloomTargets.hw !== hw || this._bloomTargets.hh !== hh) {
+        this._destroyAuxTargets();
+        this._bloomTargets = {
+          hw, hh, qw, qh,
+          hA: this._makeAuxTarget(hw, hh),
+          hB: this._makeAuxTarget(hw, hh),
+          qA: this._makeAuxTarget(qw, qh),
+          qB: this._makeAuxTarget(qw, qh)
+        };
+      }
+      return { progs: this._bloomProgs, t: this._bloomTargets };
+    }
+
+    _runBloom(fromTex, destFbo, entry, w, h) {
+      const gl = this.gl;
+      const { progs, t } = this._ensureBloom(w, h);
+      const p = entry.params || {};
+      const strength = clamp(num(p.strength, 0.9), 0, 4);
+      const threshold = clamp(num(p.threshold, 0.55), 0, 1);
+      const radius = clamp(num(p.radius, 2.5), 0.25, 10) * (this.vgl.dpr || 1);
+      const mix = clamp(entry.mix / 100, 0, 1);
+
+      gl.disable(gl.BLEND);
+      gl.bindVertexArray(this._vao);
+
+      // 1. Extract bright pixels -> half-res hA
+      gl.bindFramebuffer(gl.FRAMEBUFFER, t.hA.fbo);
+      gl.viewport(0, 0, t.hw, t.hh);
+      gl.useProgram(progs.ext.prog);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, fromTex);
+      gl.uniform1i(progs.ext.uScene, 0);
+      gl.uniform2f(progs.ext.uDstSize, t.hw, t.hh);
+      gl.uniform1f(progs.ext.uThreshold, threshold);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      // 2. Separable blur at half-res (hA -> hB -> hA)
+      gl.useProgram(progs.blur.prog);
+      gl.uniform1i(progs.blur.uTex, 0);
+      gl.uniform2f(progs.blur.uDstSize, t.hw, t.hh);
+      gl.uniform1f(progs.blur.uRadius, radius * 0.5);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, t.hB.fbo);
+      gl.bindTexture(gl.TEXTURE_2D, t.hA.tex);
+      gl.uniform2f(progs.blur.uDir, 1, 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, t.hA.fbo);
+      gl.bindTexture(gl.TEXTURE_2D, t.hB.tex);
+      gl.uniform2f(progs.blur.uDir, 0, 1);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      // 3. Downsample & wider blur at quarter-res (hA -> qB -> qA)
+      gl.viewport(0, 0, t.qw, t.qh);
+      gl.uniform2f(progs.blur.uDstSize, t.qw, t.qh);
+      gl.uniform1f(progs.blur.uRadius, radius * 0.65);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, t.qB.fbo);
+      gl.bindTexture(gl.TEXTURE_2D, t.hA.tex);
+      gl.uniform2f(progs.blur.uDir, 1, 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, t.qA.fbo);
+      gl.bindTexture(gl.TEXTURE_2D, t.qB.tex);
+      gl.uniform2f(progs.blur.uDir, 0, 1);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      // 4. Composite base + half + quarter bloom -> destFbo
+      gl.bindFramebuffer(gl.FRAMEBUFFER, destFbo);
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(progs.comp.prog);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, fromTex);
+      gl.uniform1i(progs.comp.uScene, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, t.hA.tex);
+      gl.uniform1i(progs.comp.uBloomHalf, 1);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, t.qA.tex);
+      gl.uniform1i(progs.comp.uBloomQuarter, 2);
+      gl.uniform2f(progs.comp.uDstSize, w, h);
+      gl.uniform1f(progs.comp.uStrength, strength);
+      gl.uniform1f(progs.comp.uMix, mix);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      gl.activeTexture(gl.TEXTURE0);
+      return true;
+    }
+
     // Runs one shader pass: fromTex -> destFbo (null = screen).
     _runPass(fromTex, destFbo, entry, layerPass, w, h) {
+      const def = SHADER_TYPES[entry.type];
+      if (!def) return false;
+      if (typeof def.run === 'function') {
+        return def.run(this, fromTex, destFbo, entry, layerPass, w, h);
+      }
       const rec = this._programFor(entry.type);
       if (!rec) return false;
       const gl = this.gl;
-      const def = SHADER_TYPES[entry.type];
       const at = rec.at;
       gl.bindFramebuffer(gl.FRAMEBUFFER, destFbo);
       gl.viewport(0, 0, w, h);

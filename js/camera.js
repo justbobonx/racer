@@ -1,3 +1,20 @@
+// Perspective camera constants (ground plane stays flat at z = 0)
+const CAMERA_FOV_DEG = 45;
+const CAMERA_TILT_CAR_Y_OFFSET = 0.28; // NDC offset below screen center when tilted
+const CAMERA_MAX_VIEW_DIST = 8000;     // cap for ground-wedge culling at steep pitch
+const CAMERA_HAZE_STRENGTH = 0.0;      // 0 = off; try 0.25-0.4 for subtle horizon fade
+const CAMERA_HAZE_START_MULT = 1.6;    // haze begins at cameraDist * mult
+const CAMERA_HAZE_END_MULT = 6.0;      // haze reaches max at cameraDist * mult
+const CAMERA_HAZE_COLOR = '#4a6b58';
+const CAMERA_SKY_COLOR = '#115500';    // clear color when haze is off (matches grass)
+
+const CAMERA_PRESETS = [
+  { name: 'Top-Down', pitchDeg: 0,  carOffset: 0.0 },
+  { name: 'Slight',   pitchDeg: 25, carOffset: CAMERA_TILT_CAR_Y_OFFSET * 0.75 },
+  { name: 'Medium',   pitchDeg: 40, carOffset: CAMERA_TILT_CAR_Y_OFFSET },
+  { name: 'Strong',   pitchDeg: 55, carOffset: CAMERA_TILT_CAR_Y_OFFSET * 1.15 }
+];
+
 class Camera {
   constructor( defaultx, defaulty ) {
     this.x = this.defaultx;
@@ -9,10 +26,103 @@ class Camera {
     this.offsetX = 0;
     this.offsetY = 0;
     this.cameraLock = getLocalStorage('racierCameraLock', true, v => v === 'true');
+    this.presetIndex = getLocalStorage('racierCameraPreset', 2, v => {
+      const n = parseInt(v, 10);
+      return (isFinite(n) && n >= 0 && n < CAMERA_PRESETS.length) ? n : 2;
+    });
+    this._vpMat = new Float32Array(16);
     
     this.titleZoom=0;
     this.raceZoom = getLocalStorage('racierZoomLevel', 3, parseInt);
     this.updateZoomLevel('title');
+  }
+
+  getPreset() {
+    return CAMERA_PRESETS[this.presetIndex] || CAMERA_PRESETS[0];
+  }
+
+  setPreset(index) {
+    this.presetIndex = ((index % CAMERA_PRESETS.length) + CAMERA_PRESETS.length) % CAMERA_PRESETS.length;
+    localStorage.setItem('racierCameraPreset', String(this.presetIndex));
+    return this.getPreset();
+  }
+
+  cyclePreset() {
+    return this.setPreset(this.presetIndex + 1);
+  }
+
+  buildViewProjection(width, height, effectiveZoom, forceTopDown) {
+    const preset = this.getPreset();
+    const pitchDeg = forceTopDown ? 0 : preset.pitchDeg;
+    const pitchRad = pitchDeg * PI / 180;
+    const cP = Math.cos(pitchRad);
+    const sP = Math.sin(pitchRad);
+
+    const fovRad = CAMERA_FOV_DEG * PI / 180;
+    const f = 1 / Math.tan(fovRad * 0.5);
+    const aspect = width / Math.max(1, height);
+    const zoom = Math.max(0.01, effectiveZoom || 1);
+    const D = (height * 0.5 * f) / zoom;
+
+    const carOffset = (forceTopDown || this.zoomLevel === 0 || pitchDeg === 0) ? 0 : preset.carOffset;
+    const shiftY = (carOffset > 0) ? (carOffset * D) / (f * cP + carOffset * sP) : 0;
+
+    const near = Math.max(1, D * 0.05);
+    const far = Math.max(D * 25, 25000);
+    const A = -(far + near) / (far - near);
+    const B = -(2 * far * near) / (far - near);
+
+    const cx = (this.x || 0) + (this.offsetX || 0);
+    const cy = (this.y || 0) + (this.offsetY || 0);
+    const theta = -(this.rot || 0);
+    const cT = Math.cos(theta);
+    const sT = Math.sin(theta);
+
+    const tx = -cT * cx + sT * cy;
+    const ty = (-sT * cx - cT * cy - shiftY) * cP;
+    const tz = (sT * cx + cT * cy + shiftY) * sP - D;
+
+    const fx = f / aspect;
+    const m = this._vpMat;
+    // Column 0 (wx)
+    m[0] = fx * cT;
+    m[1] = f * sT * cP;
+    m[2] = A * (-sT * sP);
+    m[3] = sT * sP;
+    // Column 1 (wy)
+    m[4] = fx * (-sT);
+    m[5] = f * cT * cP;
+    m[6] = A * (-cT * sP);
+    m[7] = cT * sP;
+    // Column 2 (wz)
+    m[8] = 0;
+    m[9] = f * sP;
+    m[10] = A * cP;
+    m[11] = -cP;
+    // Column 3 (translation)
+    m[12] = fx * tx;
+    m[13] = f * ty;
+    m[14] = A * tz + B;
+    m[15] = -tz;
+
+    const eyeRy = shiftY - D * sP;
+    const eye = {
+      x: cx + eyeRy * sT,
+      y: cy + eyeRy * cT,
+      z: D * cP
+    };
+
+    const maxDist = Math.max(CAMERA_MAX_VIEW_DIST, D * 10);
+    const haze = (CAMERA_HAZE_STRENGTH > 0 && pitchDeg > 0)
+      ? {
+          start: D * CAMERA_HAZE_START_MULT,
+          end: D * CAMERA_HAZE_END_MULT,
+          strength: CAMERA_HAZE_STRENGTH,
+          color: CAMERA_HAZE_COLOR
+        }
+      : null;
+
+    return { viewProj: m, eye, dist: D, maxDist, pitchDeg, preset, haze };
   }
   
   setFollowCar( car ){
@@ -126,4 +236,3 @@ class Camera {
     }
   }
 }
-

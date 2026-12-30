@@ -1140,33 +1140,28 @@ function drawTitleScreen(v) {
 let zoomFactor = 1;
 
 function render() {
-  vgl.beginFrame('#115500');
-  vgl.useLayer('bg');
-
-  // --- World Space (Cartesian: y-up) ---
-  vgl.save();
-  vgl.translate(0, vgl.height);
-  vgl.scale(1, -1);
-  vgl.translate(vgl.width / 2, vgl.height / 2);
-
   const effectiveZoom = zoomFactor + zoomEffect;
-  vgl.scale(effectiveZoom, effectiveZoom);
-  vgl.rotate(PI2 - camera.rot);
-  vgl.translate(-(camera.x + camera.offsetX), -(camera.y + camera.offsetY));
+  const camInfo = camera.buildViewProjection(vgl.width, vgl.height, effectiveZoom, gameState === 'stopped');
+  const clearColor = (camInfo.haze && camInfo.haze.strength > 0) ? CAMERA_HAZE_COLOR : CAMERA_SKY_COLOR;
+  vgl.beginFrame(clearColor);
 
+  // --- World Space (flat ground plane z = 0, projected by perspective camera) ---
+  vgl.setCamera(camInfo.viewProj, {
+    eye: camInfo.eye,
+    maxDist: camInfo.maxDist,
+    haze: camInfo.haze
+  });
+
+  vgl.useLayer('bg');
   // Baked raster background (grass, road, lane lines) with ground marks
   // (tire skids & explosion scorches) stamped on top
   vgl.drawTileLayer(trackMarksLayer);
 
-  vgl.useLayer('world');
-
+  vgl.useLayer('walls');
   // Walls & start line
   drawPoints(vgl, outerPoints, '#aa9977', null, 4);
   drawPoints(vgl, innerPoints, '#aa9977', null, 4);
   drawStartLine(vgl);
-
-  // Bushes (static vector mesh)
-  vgl.drawMesh(trackMesh);
 
   if (guiLevel === 'debug') {
     drawPoints(vgl, preAngleInnerPoints, '#ff00ff99', null, 5);
@@ -1178,9 +1173,10 @@ function render() {
     }
   }
 
+  vgl.useLayer('world');
+  // Trees/bushes (static vector mesh) and cars (outlined by 'world' outline pass)
+  vgl.drawMesh(trackMesh);
   deadCars.forEach(car => car.draw(vgl));
-  bgEffects.forEach(eff => eff.draw(vgl));
-  bgObjects.forEach(obj => obj.draw(vgl));
 
   if (guiLevel === 'debug') {
     cars.forEach(car => car.drawVelocityLine(vgl));
@@ -1188,11 +1184,16 @@ function render() {
   }
 
   cars.forEach(car => car.draw(vgl));
+
+  vgl.useLayer('fx');
+  // Effects, pickups, bullets, sparks, explosions (glow via 'fx' bloom pass)
+  bgEffects.forEach(eff => eff.draw(vgl));
+  bgObjects.forEach(obj => obj.draw(vgl));
   fgObjects.forEach(obj => obj.draw(vgl));
   fgEffects.forEach(eff => eff.draw(vgl));
 
-  vgl.restore();
-
+  // Switch back to flat 2D screen space for HUD
+  vgl.clearCamera();
   vgl.useLayer('hud');
 
   // --- Slow-mo Radial Vignette Shader Pass ---
@@ -1207,20 +1208,24 @@ function render() {
   if (guiLevel !== 'off') {
     const trackLengthMiles = (currentTrack.getTotalLength() / 5280).toFixed(2);
 
-    vgl.fillRoundedRect(10, 10, 225, 60, 8, 'rgba(0, 0, 0, 0.6)');
+    const camPreset = camera.getPreset();
+    vgl.fillRoundedRect(10, 10, 255, 78, 8, 'rgba(0, 0, 0, 0.6)');
     vgl.drawText(`FPS: ${fps.toFixed(1)} T: ${gameElapsedTime.toFixed(1)}s x${simSpeedFactor.toFixed(2)}`, 18, 26, {
       size: 10, color: '#ffffff', align: 'left', lineWidth: 1.3
     });
     vgl.drawText(`Zm: ${zoomFactor.toFixed(2)}[${camera.zoomLevel}] ${((((camera.rot % PI2) + PI2) % PI2) / PI * 180).toFixed(0)} Trk: ${trackLengthMiles}mi`, 18, 44, {
       size: 10, color: '#ffffff', align: 'left', lineWidth: 1.3
     });
-    vgl.drawText(`${shaderStatusText()}  [G] [ ]`, 18, 62, {
+    vgl.drawText(`Cam: ${camPreset.name} ${camPreset.pitchDeg}d [T] Out[O] Glow[B]`, 18, 62, {
+      size: 10, color: '#88eeff', align: 'left', lineWidth: 1.3
+    });
+    vgl.drawText(`${shaderStatusText()}  [G] [ ]`, 18, 80, {
       size: 10, color: '#ffff88', align: 'left', lineWidth: 1.3
     });
 
     const boxWidth = 210;
     const boxX = 10;
-    let currentY = 60;
+    let currentY = 96;
 
     allCars.forEach((car, index) => {
       const boxMargin = 8;
@@ -1453,6 +1458,15 @@ function render() {
       size: 12, color: '#ffff88', align: 'left', lineWidth: 1.5
     });
   }
+  if (cameraNoticeTimer > 0) {
+    vgl.useLayer('hud');
+    const ny = (guiLevel === 'off') ? (shaderNoticeTimer > 0 ? 48 : 26) : 104;
+    const nx = (guiLevel === 'off') ? 18 : 275;
+    vgl.drawText(cameraNoticeText, nx, ny, {
+      size: 13, color: '#88eeff', align: 'left', lineWidth: 1.6,
+      shadow: { color: '#000000cc', blur: 1, offsetX: 1, offsetY: 1 }
+    });
+  }
 
   vgl.endFrame();
 }
@@ -1474,6 +1488,8 @@ function gameLoop() {
 }
 
 function animate(time) {
+  const realDt = Math.min((time - lastTime) / 1000, 0.1);
+  if (cameraNoticeTimer > 0) cameraNoticeTimer = Math.max(0, cameraNoticeTimer - realDt);
   lastTime = time;
 
   frameCount++;  

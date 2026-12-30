@@ -592,29 +592,101 @@
   };
 
   // =========================================================================
+  // 4x4 Matrix Helpers (column-major Float32Array for WebGL)
+  // =========================================================================
+  function writeOrthoMat4(out, w, h) {
+    out.fill(0);
+    out[0] = 2 / w;
+    out[5] = -2 / h;
+    out[10] = 1;
+    out[12] = -1;
+    out[13] = 1;
+    out[15] = 1;
+    return out;
+  }
+
+  function invertMat4(m) {
+    const out = new Float32Array(16);
+    const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3];
+    const a10 = m[4], a11 = m[5], a12 = m[6], a13 = m[7];
+    const a20 = m[8], a21 = m[9], a22 = m[10], a23 = m[11];
+    const a30 = m[12], a31 = m[13], a32 = m[14], a33 = m[15];
+
+    const b00 = a00 * a11 - a01 * a10;
+    const b01 = a00 * a12 - a02 * a10;
+    const b02 = a00 * a13 - a03 * a10;
+    const b03 = a01 * a12 - a02 * a11;
+    const b04 = a01 * a13 - a03 * a11;
+    const b05 = a02 * a13 - a03 * a12;
+    const b06 = a20 * a31 - a21 * a30;
+    const b07 = a20 * a32 - a22 * a30;
+    const b08 = a20 * a33 - a23 * a30;
+    const b09 = a21 * a32 - a22 * a31;
+    const b10 = a21 * a33 - a23 * a31;
+    const b11 = a22 * a33 - a23 * a32;
+
+    let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+    if (Math.abs(det) < 1e-12) return null;
+    det = 1.0 / det;
+
+    out[0] = (a11 * b11 - a12 * b10 + a13 * b09) * det;
+    out[1] = (a02 * b10 - a01 * b11 - a03 * b09) * det;
+    out[2] = (a31 * b05 - a32 * b04 + a33 * b03) * det;
+    out[3] = (a22 * b04 - a21 * b05 - a23 * b03) * det;
+    out[4] = (a12 * b08 - a10 * b11 - a13 * b07) * det;
+    out[5] = (a00 * b11 - a02 * b08 + a03 * b07) * det;
+    out[6] = (a32 * b02 - a30 * b05 - a33 * b01) * det;
+    out[7] = (a20 * b05 - a22 * b02 + a23 * b01) * det;
+    out[8] = (a10 * b10 - a11 * b08 + a13 * b06) * det;
+    out[9] = (a01 * b08 - a00 * b10 - a03 * b06) * det;
+    out[10] = (a30 * b04 - a31 * b02 + a33 * b00) * det;
+    out[11] = (a21 * b02 - a20 * b04 - a23 * b00) * det;
+    out[12] = (a11 * b07 - a10 * b09 - a12 * b06) * det;
+    out[13] = (a00 * b09 - a01 * b07 + a02 * b06) * det;
+    out[14] = (a31 * b01 - a30 * b03 - a32 * b00) * det;
+    out[15] = (a20 * b03 - a21 * b01 + a22 * b00) * det;
+    return out;
+  }
+
+  function unprojectNdc(invVP, nx, ny, nz) {
+    const x = invVP[0] * nx + invVP[4] * ny + invVP[8] * nz + invVP[12];
+    const y = invVP[1] * nx + invVP[5] * ny + invVP[9] * nz + invVP[13];
+    const z = invVP[2] * nx + invVP[6] * ny + invVP[10] * nz + invVP[14];
+    const w = invVP[3] * nx + invVP[7] * ny + invVP[11] * nz + invVP[15];
+    if (Math.abs(w) < 1e-9) return null;
+    return { x: x / w, y: y / w, z: z / w };
+  }
+
+  // =========================================================================
   // Shaders (WebGL 2 GLSL ES 3.00)
   // =========================================================================
   const VECTOR_VS = `#version 300 es
     precision highp float;
     layout(location = 0) in vec2 a_pos;
     layout(location = 1) in vec4 a_color;
-    uniform vec2 u_resolution;
+    uniform mat4 u_viewProj;
     uniform mat3 u_matrix;
+    uniform vec3 u_haze;      // x = startDist, y = endDist, z = strength
     out vec4 v_color;
+    out float v_fog;
     void main() {
       vec3 p = u_matrix * vec3(a_pos, 1.0);
-      vec2 clip = (p.xy / u_resolution) * 2.0 - 1.0;
-      gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+      gl_Position = u_viewProj * vec4(p.xy, 0.0, 1.0);
       v_color = a_color;
+      v_fog = (u_haze.z > 0.0)
+        ? clamp((gl_Position.w - u_haze.x) / max(u_haze.y - u_haze.x, 1.0), 0.0, 1.0) * u_haze.z
+        : 0.0;
     }
   `;
 
   const VECTOR_FS = `#version 300 es
     precision highp float;
     in vec4 v_color;
+    in float v_fog;
+    uniform vec3 u_hazeColor;
     out vec4 outColor;
     void main() {
-      outColor = v_color;
+      outColor = vec4(mix(v_color.rgb, u_hazeColor, v_fog), v_color.a);
     }
   `;
 
@@ -652,28 +724,36 @@
     }
   `;
 
-  // Tiled render-to-texture layer: textured quads (positions pre-transformed on CPU)
+  // Tiled render-to-texture layer: textured quads (local 2D transform applied on CPU,
+  // view-projection applied in vertex shader for perspective-correct UVs)
   const TILE_VS = `#version 300 es
     precision highp float;
     layout(location = 0) in vec2 a_pos;
     layout(location = 1) in vec2 a_uv;
-    uniform vec2 u_resolution;
+    uniform mat4 u_viewProj;
+    uniform vec3 u_haze;      // x = startDist, y = endDist, z = strength
     out vec2 v_uv;
+    out float v_fog;
     void main() {
-      vec2 clip = (a_pos / u_resolution) * 2.0 - 1.0;
-      gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+      gl_Position = u_viewProj * vec4(a_pos, 0.0, 1.0);
       v_uv = a_uv;
+      v_fog = (u_haze.z > 0.0)
+        ? clamp((gl_Position.w - u_haze.x) / max(u_haze.y - u_haze.x, 1.0), 0.0, 1.0) * u_haze.z
+        : 0.0;
     }
   `;
 
   const TILE_FS = `#version 300 es
     precision highp float;
     in vec2 v_uv;
+    in float v_fog;
     uniform sampler2D u_tex;
+    uniform vec3 u_hazeColor;
     out vec4 outColor;
     void main() {
       // Tile textures store premultiplied alpha
-      outColor = texture(u_tex, v_uv);
+      vec4 c = texture(u_tex, v_uv);
+      outColor = vec4(mix(c.rgb, u_hazeColor * c.a, v_fog), c.a);
     }
   `;
 
@@ -1006,7 +1086,9 @@
       const maxTex = engine.gl.getParameter(engine.gl.MAX_TEXTURE_SIZE) || 4096;
       this.tileSize = Math.min(size, maxTex);
       this.tileWorld = this.tileSize / this.pxPerUnit;
-      this.tiles = new Map(); // 'tx,ty' -> { tx, ty, tex, fbo }
+      this.mipmaps = o.mipmaps !== false;
+      this.tiles = new Map(); // 'tx,ty' -> { tx, ty, tex, fbo, mipDirty }
+      this._dirtyMipTiles = new Set();
       this._disposed = false;
     }
 
@@ -1039,6 +1121,7 @@
         gl.deleteTexture(t.tex);
       }
       this.tiles.clear();
+      this._dirtyMipTiles.clear();
       this._disposed = false;
     }
 
@@ -1080,10 +1163,20 @@
       }
       this.gl = gl;
 
+      // Optional anisotropic filtering for tilted tile layers
+      this._anisoExt = gl.getExtension('EXT_texture_filter_anisotropic') ||
+        gl.getExtension('MOZ_EXT_texture_filter_anisotropic') ||
+        gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic');
+      this._anisoMax = this._anisoExt
+        ? Math.min(4, gl.getParameter(this._anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1)
+        : 1;
+
       // Programs
       this._vecProg = createProgram(gl, VECTOR_VS, VECTOR_FS);
-      this._uRes = gl.getUniformLocation(this._vecProg, 'u_resolution');
+      this._uVP = gl.getUniformLocation(this._vecProg, 'u_viewProj');
       this._uMat = gl.getUniformLocation(this._vecProg, 'u_matrix');
+      this._uHaze = gl.getUniformLocation(this._vecProg, 'u_haze');
+      this._uHazeColor = gl.getUniformLocation(this._vecProg, 'u_hazeColor');
 
       this._vigProg = createProgram(gl, FULLSCREEN_VS, VIGNETTE_FS);
       this._uVigColor = gl.getUniformLocation(this._vigProg, 'u_color');
@@ -1120,6 +1213,16 @@
       // y' = b*x + d*y + ty
       this._mat = [1, 0, 0, 1, 0, 0];
       this._stack = [];
+
+      // Optional 3D perspective camera (null = standard 2D screen-space ortho)
+      this._camVP = null;
+      this._camInvVP = null;
+      this._camEye = null;
+      this._camMaxDist = 8000;
+      this._camHaze = [0, 1, 0];
+      this._camHazeColor = [0, 0, 0];
+      this._orthoMat = new Float32Array(16);
+      this._tileOrthoMat = new Float32Array(16);
 
       // Blend state
       this._blendMode = 'normal';
@@ -1263,6 +1366,9 @@
       }
       this._fbo = null;
       this._destroyLayerTargets();
+      if (this.shaders && typeof this.shaders._destroyAuxTargets === 'function') {
+        this.shaders._destroyAuxTargets();
+      }
     }
 
     _rebuildPostFBO(w, h) {
@@ -1451,13 +1557,18 @@
       this._stack.length = 0;
       this._mat = [1, 0, 0, 1, 0, 0];
       this._blendMode = 'normal';
+      this._camVP = null;
+      this._camInvVP = null;
+      this._camEye = null;
+      this._camHaze = [0, 1, 0];
+      this._camHazeColor = [0, 0, 0];
 
       this._frameClear = clearColor ? parseColor(clearColor) : [0, 0, 0, 1];
       this._layerIndex = 0;
       this._layerIsolated = this._layerIsolationWanted();
       for (const layer of this._layers) layer.used = false;
 
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      this._restoreBlendFunc();
 
       if (this._layerIsolated) {
         // Each layer is cleared (transparent) the first time it is drawn to this frame.
@@ -1599,12 +1710,122 @@
       if (mode === this._blendMode) return;
       this.flush();
       this._blendMode = mode;
-      const gl = this.gl;
-      if (mode === 'add') {
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+      this._restoreBlendFunc();
+    }
+
+    // -----------------------------------------------------------------------
+    // 3D Perspective Camera (world-space ground plane z = 0)
+    // -----------------------------------------------------------------------
+    setCamera(viewProj, opts) {
+      this.flush();
+      const o = opts || {};
+      this._camVP = viewProj ? new Float32Array(viewProj) : null;
+      this._camInvVP = this._camVP ? invertMat4(this._camVP) : null;
+      this._camEye = o.eye || null;
+      this._camMaxDist = (typeof o.maxDist === 'number' && o.maxDist > 0) ? o.maxDist : 8000;
+      if (o.haze && o.haze.strength > 0) {
+        this._camHaze = [o.haze.start || 0, o.haze.end || 1, o.haze.strength];
+        const hc = o.haze.color ? parseColor(o.haze.color) : [0.3, 0.4, 0.35, 1];
+        this._camHazeColor = [hc[0], hc[1], hc[2]];
       } else {
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        this._camHaze = [0, 1, 0];
+        this._camHazeColor = [0, 0, 0];
       }
+    }
+
+    clearCamera() {
+      this.flush();
+      this._camVP = null;
+      this._camInvVP = null;
+      this._camEye = null;
+      this._camHaze = [0, 1, 0];
+      this._camHazeColor = [0, 0, 0];
+    }
+
+    _activeViewProj() {
+      if (this._camVP) return this._camVP;
+      return writeOrthoMat4(this._orthoMat, this.width, this.height);
+    }
+
+    // Computes the conservative world-space bounding box of the visible ground
+    // plane (z = 0). Under a perspective camera, intersects the 4 frustum
+    // corner rays with z = 0, clamped to _camMaxDist so steep pitch never
+    // stretches to infinity.
+    getVisibleGroundBounds() {
+      if (this._camInvVP) {
+        const invVP = this._camInvVP;
+        const maxD = this._camMaxDist;
+        const eye = this._camEye || unprojectNdc(invVP, 0, 0, -1) || { x: 0, y: 0, z: 1000 };
+        const ndcCorners = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+        const pts = [];
+        for (let i = 0; i < 4; i++) {
+          const p0 = unprojectNdc(invVP, ndcCorners[i][0], ndcCorners[i][1], -1);
+          const p1 = unprojectNdc(invVP, ndcCorners[i][0], ndcCorners[i][1], 1);
+          if (!p0 || !p1) continue;
+          const dx = p1.x - p0.x;
+          const dy = p1.y - p0.y;
+          const dz = p1.z - p0.z;
+          let gx, gy;
+          if (dz < -1e-6) {
+            const t = -p0.z / dz;
+            if (t > 0) {
+              gx = p0.x + t * dx;
+              gy = p0.y + t * dy;
+              const rx = gx - eye.x, ry = gy - eye.y;
+              const d = Math.hypot(rx, ry);
+              if (d > maxD) {
+                const s = maxD / d;
+                gx = eye.x + rx * s;
+                gy = eye.y + ry * s;
+              }
+            } else {
+              const hlen = Math.hypot(dx, dy) || 1;
+              gx = eye.x + (dx / hlen) * maxD;
+              gy = eye.y + (dy / hlen) * maxD;
+            }
+          } else {
+            // Ray is at or above horizon: project horizontally to maxD
+            const hlen = Math.hypot(dx, dy) || 1;
+            gx = eye.x + (dx / hlen) * maxD;
+            gy = eye.y + (dy / hlen) * maxD;
+          }
+          pts.push({ x: gx, y: gy });
+        }
+        if (pts.length > 0) {
+          let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+          for (const p of pts) {
+            if (p.x < minX) minX = p.x;
+            if (p.x > maxX) maxX = p.x;
+            if (p.y < minY) minY = p.y;
+            if (p.y > maxY) maxY = p.y;
+          }
+          return { minX, minY, maxX, maxY, corners: pts };
+        }
+      }
+
+      // 2D ortho fallback: invert current 2D transform on the 4 screen corners
+      const m = this._mat;
+      const det = m[0] * m[3] - m[2] * m[1];
+      if (Math.abs(det) <= 1e-12) {
+        return { minX: -Infinity, minY: -Infinity, maxX: Infinity, maxY: Infinity, corners: null };
+      }
+      const ia = m[3] / det, ib = -m[1] / det, ic = -m[2] / det, id = m[0] / det;
+      const itx = -(ia * m[4] + ic * m[5]);
+      const ity = -(ib * m[4] + id * m[5]);
+      const W = this.width, H = this.height;
+      const screenCorners = [0, 0, W, 0, W, H, 0, H];
+      const pts = [];
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (let i = 0; i < 8; i += 2) {
+        const wx = ia * screenCorners[i] + ic * screenCorners[i + 1] + itx;
+        const wy = ib * screenCorners[i] + id * screenCorners[i + 1] + ity;
+        pts.push({ x: wx, y: wy });
+        if (wx < minX) minX = wx;
+        if (wx > maxX) maxX = wx;
+        if (wy < minY) minY = wy;
+        if (wy > maxY) maxY = wy;
+      }
+      return { minX, minY, maxX, maxY, corners: pts };
     }
 
     // -----------------------------------------------------------------------
@@ -1701,7 +1922,9 @@
       const gl = this.gl;
       const m = this._mat;
       gl.useProgram(this._vecProg);
-      gl.uniform2f(this._uRes, this.width, this.height);
+      gl.uniformMatrix4fv(this._uVP, false, this._activeViewProj());
+      gl.uniform3f(this._uHaze, this._camHaze[0], this._camHaze[1], this._camHaze[2]);
+      gl.uniform3f(this._uHazeColor, this._camHazeColor[0], this._camHazeColor[1], this._camHazeColor[2]);
       // Column-major mat3 for GLSL
       gl.uniformMatrix3fv(this._uMat, false, [
         m[0], m[1], 0,
@@ -1792,7 +2015,9 @@
       if (this._batchCount === 0) return;
       const gl = this.gl;
       gl.useProgram(this._vecProg);
-      gl.uniform2f(this._uRes, this.width, this.height);
+      gl.uniformMatrix4fv(this._uVP, false, this._activeViewProj());
+      gl.uniform3f(this._uHaze, this._camHaze[0], this._camHaze[1], this._camHaze[2]);
+      gl.uniform3f(this._uHazeColor, this._camHazeColor[0], this._camHazeColor[1], this._camHazeColor[2]);
       gl.uniformMatrix3fv(this._uMat, false, [
         1, 0, 0,
         0, 1, 0,
@@ -2390,8 +2615,10 @@
       if (this._tileProg) return;
       const gl = this.gl;
       this._tileProg = createProgram(gl, TILE_VS, TILE_FS);
-      this._uTileRes = gl.getUniformLocation(this._tileProg, 'u_resolution');
+      this._uTileVP = gl.getUniformLocation(this._tileProg, 'u_viewProj');
       this._uTileTex = gl.getUniformLocation(this._tileProg, 'u_tex');
+      this._uTileHaze = gl.getUniformLocation(this._tileProg, 'u_haze');
+      this._uTileHazeColor = gl.getUniformLocation(this._tileProg, 'u_hazeColor');
       this._tileQuadData = new Float32Array(6 * 4);
       this._tileQuadVbo = gl.createBuffer();
       this._tileQuadVao = gl.createVertexArray();
@@ -2422,16 +2649,23 @@
       const tex = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER,
+        layer.mipmaps ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      if (layer.mipmaps && this._anisoExt && this._anisoMax > 1) {
+        gl.texParameterf(gl.TEXTURE_2D, this._anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, this._anisoMax);
+      }
       const fbo = gl.createFramebuffer();
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT);
-      const tile = { tx: tx, ty: ty, tex: tex, fbo: fbo };
+      if (layer.mipmaps) {
+        gl.generateMipmap(gl.TEXTURE_2D);
+      }
+      const tile = { tx: tx, ty: ty, tex: tex, fbo: fbo, mipDirty: false };
       layer.tiles.set(tx + ',' + ty, tile);
       return tile;
     }
@@ -2440,6 +2674,8 @@
       const gl = this.gl;
       if (this._blendMode === 'add') {
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+      } else if (this._layerIsolated) {
+        gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       } else {
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       }
@@ -2502,7 +2738,9 @@
       const size = layer.tileSize;
       const ppu = layer.pxPerUnit;
       gl.useProgram(this._vecProg);
-      gl.uniform2f(this._uRes, size, size);
+      gl.uniformMatrix4fv(this._uVP, false, writeOrthoMat4(this._tileOrthoMat, size, size));
+      gl.uniform3f(this._uHaze, 0, 1, 0);
+      gl.uniform3f(this._uHazeColor, 0, 0, 0);
       gl.viewport(0, 0, size, size);
       gl.enable(gl.BLEND);
       // Premultiplied accumulation onto the tile:
@@ -2526,6 +2764,10 @@
             -ox * ppu, size + oy * ppu, 1
           ]);
           gl.drawArrays(gl.TRIANGLES, 0, count / 6);
+          if (layer.mipmaps) {
+            tile.mipDirty = true;
+            layer._dirtyMipTiles.add(tile);
+          }
         }
       }
       gl.bindVertexArray(null);
@@ -2542,7 +2784,7 @@
         const prog = createProgram(gl, VECTOR_VS, NOISE_FS);
         this._noiseProg = {
           prog: prog,
-          uRes: gl.getUniformLocation(prog, 'u_resolution'),
+          uVP: gl.getUniformLocation(prog, 'u_viewProj'),
           uMat: gl.getUniformLocation(prog, 'u_matrix'),
           uOrigin: gl.getUniformLocation(prog, 'u_origin'),
           uNoise: gl.getUniformLocation(prog, 'u_noise')
@@ -2563,7 +2805,7 @@
         const u = (name) => gl.getUniformLocation(prog, name);
         this._grassProg = {
           prog: prog,
-          uRes: u('u_resolution'),
+          uVP: u('u_viewProj'),
           uMat: u('u_matrix'),
           uOrigin: u('u_origin'),
           uPpu: u('u_ppu'),
@@ -2669,15 +2911,18 @@
       gl.viewport(0, 0, size, size);
       gl.enable(gl.BLEND);
       gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      const tileVP = writeOrthoMat4(this._tileOrthoMat, size, size);
       gl.useProgram(this._vecProg);
-      gl.uniform2f(this._uRes, size, size);
+      gl.uniformMatrix4fv(this._uVP, false, tileVP);
+      gl.uniform3f(this._uHaze, 0, 1, 0);
+      gl.uniform3f(this._uHazeColor, 0, 0, 0);
       if (noise) {
         gl.useProgram(noise.prog);
-        gl.uniform2f(noise.uRes, size, size);
+        gl.uniformMatrix4fv(noise.uVP, false, tileVP);
       }
       if (grass) {
         gl.useProgram(grass.prog);
-        gl.uniform2f(grass.uRes, size, size);
+        gl.uniformMatrix4fv(grass.uVP, false, tileVP);
       }
 
       for (let ty = ty0; ty <= ty1; ty++) {
@@ -2727,6 +2972,12 @@
             gl.drawArrays(gl.TRIANGLES, p.first, p.count);
           }
           if (msFbo) this._resolveInto(msFbo, tile.fbo, size, size);
+          if (layer.mipmaps) {
+            gl.bindTexture(gl.TEXTURE_2D, tile.tex);
+            gl.generateMipmap(gl.TEXTURE_2D);
+            tile.mipDirty = false;
+            layer._dirtyMipTiles.delete(tile);
+          }
         }
       }
       gl.bindVertexArray(null);
@@ -2750,33 +3001,38 @@
       const gl = this.gl;
       this._ensureTilePrograms();
 
-      // Conservative world-space view bounds: invert the current transform on the
-      // four screen corners and take their bounding box.
+      // Conservative world-space view bounds (perspective frustum-ground wedge
+      // when a 3D camera is active, or 2D screen rect otherwise).
       const m = this._mat;
-      const det = m[0] * m[3] - m[2] * m[1];
-      let vx0 = -Infinity, vy0 = -Infinity, vx1 = Infinity, vy1 = Infinity;
-      if (Math.abs(det) > 1e-12) {
-        const ia = m[3] / det, ib = -m[1] / det, ic = -m[2] / det, id = m[0] / det;
-        const itx = -(ia * m[4] + ic * m[5]);
-        const ity = -(ib * m[4] + id * m[5]);
-        vx0 = Infinity; vy0 = Infinity; vx1 = -Infinity; vy1 = -Infinity;
-        const W = this.width, H = this.height;
-        const corners = [0, 0, W, 0, 0, H, W, H];
-        for (let i = 0; i < 8; i += 2) {
-          const sx = corners[i], sy = corners[i + 1];
-          const wx = ia * sx + ic * sy + itx;
-          const wy = ib * sx + id * sy + ity;
-          if (wx < vx0) vx0 = wx;
-          if (wx > vx1) vx1 = wx;
-          if (wy < vy0) vy0 = wy;
-          if (wy > vy1) vy1 = wy;
+      const bounds = this.getVisibleGroundBounds();
+      let vx0 = bounds.minX, vy0 = bounds.minY, vx1 = bounds.maxX, vy1 = bounds.maxY;
+      // If a 3D camera is active AND a non-identity local 2D transform is pushed,
+      // transform the world bounds back into the tile layer's local space.
+      if (this._camVP && bounds.corners &&
+          (m[0] !== 1 || m[1] !== 0 || m[2] !== 0 || m[3] !== 1 || m[4] !== 0 || m[5] !== 0)) {
+        const det = m[0] * m[3] - m[2] * m[1];
+        if (Math.abs(det) > 1e-12) {
+          const ia = m[3] / det, ib = -m[1] / det, ic = -m[2] / det, id = m[0] / det;
+          const itx = -(ia * m[4] + ic * m[5]);
+          const ity = -(ib * m[4] + id * m[5]);
+          vx0 = Infinity; vy0 = Infinity; vx1 = -Infinity; vy1 = -Infinity;
+          for (const p of bounds.corners) {
+            const lx = ia * p.x + ic * p.y + itx;
+            const ly = ib * p.x + id * p.y + ity;
+            if (lx < vx0) vx0 = lx;
+            if (lx > vx1) vx1 = lx;
+            if (ly < vy0) vy0 = ly;
+            if (ly > vy1) vy1 = ly;
+          }
         }
       }
 
       const tw = layer.tileWorld;
       const q = this._tileQuadData;
       gl.useProgram(this._tileProg);
-      gl.uniform2f(this._uTileRes, this.width, this.height);
+      gl.uniformMatrix4fv(this._uTileVP, false, this._activeViewProj());
+      gl.uniform3f(this._uTileHaze, this._camHaze[0], this._camHaze[1], this._camHaze[2]);
+      gl.uniform3f(this._uTileHazeColor, this._camHazeColor[0], this._camHazeColor[1], this._camHazeColor[2]);
       gl.uniform1i(this._uTileTex, 0);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindVertexArray(this._tileQuadVao);
@@ -2789,6 +3045,13 @@
         const x0 = tile.tx * tw, y0 = tile.ty * tw;
         const x1 = x0 + tw, y1 = y0 + tw;
         if (x1 < vx0 || x0 > vx1 || y1 < vy0 || y0 > vy1) continue;
+
+        gl.bindTexture(gl.TEXTURE_2D, tile.tex);
+        if (layer.mipmaps && tile.mipDirty) {
+          gl.generateMipmap(gl.TEXTURE_2D);
+          tile.mipDirty = false;
+          layer._dirtyMipTiles.delete(tile);
+        }
 
         // Corners in world space; v = 0 at the world-bottom edge (texture bottom)
         const px = [x0, x1, x1, x0];
@@ -2808,7 +3071,6 @@
           q[k * 4 + 2] = pu[c];
           q[k * 4 + 3] = pv[c];
         }
-        gl.bindTexture(gl.TEXTURE_2D, tile.tex);
         gl.bufferSubData(gl.ARRAY_BUFFER, 0, q);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
       }

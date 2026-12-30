@@ -20,7 +20,7 @@ rando = Math.random;
 
 // WebGL 2 Vector Engine
 const vgl = new VecGL({ antialias: true });
-vgl.defineLayers(['bg', 'world', 'hud']);
+vgl.defineLayers(['bg', 'walls', 'world', 'fx', 'hud']);
 const canvas = vgl.canvas;
 
 // Pluggable track generator selection & retained GPU meshes
@@ -127,29 +127,75 @@ let simSpeedFactor = getLocalStorage('racierSimSpeed', 1, parseFloat);
 
 const guiLevels = ['info', 'off', 'debug'];
 
+// Per-layer vector effects: silhouettes on 'world' (trees & cars), bloom on 'fx' (sparks/bullets/explosions)
+let OUTLINE_ENABLED = true;
+const OUTLINE_COLOR = '#061208';
+const OUTLINE_ALPHA = 0.85;
+const OUTLINE_THICKNESS = 1.5;        // screen pixels (scaled by DPR)
+const OUTLINE_ALPHA_THRESHOLD = 0.75; // ignores semi-transparent shadows
+
+let GLOW_ENABLED = true;
+const GLOW_STRENGTH = 0.9;
+const GLOW_THRESHOLD = 0.55;
+const GLOW_RADIUS = 2.5;
+
 // Shader presets (G cycles) and pixel size ([ and ])
 const vecShaders = new VecShaders(vgl);
 const shaderPresetCycle = ['off', 'crt', 'crt_heavy', 'slats', 'crt_slats', 'world_slats'];
+let currentShaderPreset = 'off';
 let shaderPixelSize = getLocalStorage('racerShaderPixelSize', 3, v => {
   const n = parseFloat(v);
   return isFinite(n) ? Math.max(1, Math.min(8, n)) : 3;
 });
 let shaderNoticeTimer = 0;
+let cameraNoticeTimer = 0;
+let cameraNoticeText = '';
+
+function showHudNotice(text) {
+  cameraNoticeText = text;
+  cameraNoticeTimer = 2.5;
+}
+
 function applyShaderPixelSize() {
   for (const e of vecShaders.getEntries()) {
     if (e.params && 'pixel_size' in e.params) vecShaders.setParam(e.id, 'pixel_size', shaderPixelSize);
   }
 }
+
+function applyWorldEffects() {
+  vecShaders.remove('world_outline');
+  vecShaders.remove('fx_glow');
+  if (OUTLINE_ENABLED) {
+    vecShaders.add('outline', {
+      thickness: OUTLINE_THICKNESS,
+      color: OUTLINE_COLOR,
+      alpha: OUTLINE_ALPHA,
+      threshold: OUTLINE_ALPHA_THRESHOLD
+    }, { id: 'world_outline', target: 'world', mix: 100 });
+  }
+  if (GLOW_ENABLED) {
+    vecShaders.add('bloom', {
+      strength: GLOW_STRENGTH,
+      threshold: GLOW_THRESHOLD,
+      radius: GLOW_RADIUS
+    }, { id: 'fx_glow', target: 'fx', mix: 100 });
+  }
+  // Keep preset name intact so G cycling and HUD status stay accurate
+  vecShaders.presetName = currentShaderPreset;
+}
+
 function setShaderPreset(name) {
   if (!vecShaders.applyPreset(name)) return;
+  currentShaderPreset = name;
   applyShaderPixelSize();
+  applyWorldEffects();
   localStorage.setItem('racerShaderPreset', name);
   shaderNoticeTimer = 2.5;
 }
 setShaderPreset(getLocalStorage('racerShaderPreset', 'off', v => shaderPresetCycle.includes(v) ? v : 'off'));
 shaderNoticeTimer = 0;
 function shaderStatusText() {
-  const name = vecShaders.getPresetName() || 'custom';
+  const name = currentShaderPreset || vecShaders.getPresetName() || 'custom';
   const px = vecShaders.getPixelSize();
   return `Shader: ${name}` + (px !== null ? ` px ${px}` : '');
 }
@@ -243,6 +289,26 @@ gt.addEventListener('keydown', (event) => {
   } else if (event.key.toLowerCase() === 'p') {
     event.preventDefault();
     if (!event.repeat) togglePlayerControl();
+  } else if (event.key.toLowerCase() === 't') {
+    event.preventDefault();
+    if (!event.repeat && typeof camera !== 'undefined' && camera) {
+      const p = camera.cyclePreset();
+      showHudNotice(`Cam: ${p.name} (${p.pitchDeg} deg)`);
+    }
+  } else if (event.key.toLowerCase() === 'o') {
+    event.preventDefault();
+    if (!event.repeat) {
+      OUTLINE_ENABLED = !OUTLINE_ENABLED;
+      applyWorldEffects();
+      showHudNotice(`Outlines: ${OUTLINE_ENABLED ? 'ON' : 'OFF'}`);
+    }
+  } else if (event.key.toLowerCase() === 'b') {
+    event.preventDefault();
+    if (!event.repeat) {
+      GLOW_ENABLED = !GLOW_ENABLED;
+      applyWorldEffects();
+      showHudNotice(`Glow: ${GLOW_ENABLED ? 'ON' : 'OFF'}`);
+    }
   }
 });
 
