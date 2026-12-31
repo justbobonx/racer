@@ -511,8 +511,8 @@ const GRASS_EDGE = 1;               // blob edge softness, in world units (about
 // ---------------------------------------------------------------------------
 // Cutout world: solid walls, raised trees/bushes, ground shadows, chunked meshes
 // ---------------------------------------------------------------------------
-const WALL_THICKNESS = 10;         // wall cutout thickness, away from the road
-const WALL_HEIGHT = 3;             // wall cutout height
+const WALL_THICKNESS = 8;         // wall cutout thickness, away from the road
+const WALL_HEIGHT = 4;             // wall cutout height
 const WALL_OUTLINE_COLOR = '#aa9977';
 const WALL_FILL_SHADE = 0.62;      // fill brightness vs outline color
 const WALL_LINE_WIDTH = 2;         // outline width on the two long sides
