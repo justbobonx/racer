@@ -4,6 +4,24 @@
 // ---------------------------------------------------------------------------
 const CAR_TIRE_HEIGHT = 1;
 
+// Exhaust flames, scaled from each drawn flame's anchor at its base.
+const CAR_FLAME_LENGTH = 0.8;            // drawn length at full engine push
+const CAR_FLAME_MIN_INTENSITY = 0.05;    // same threshold as exhaust smoke
+const CAR_FLAME_FLICKER_MIN = 0.045;     // shortest time before switching pipes, seconds
+const CAR_FLAME_FLICKER_MAX = 0.095;     // longest time before switching pipes, seconds
+const CAR_FLAME_LENGTH_MIN = 0.8;        // random length flicker, lower multiplier
+const CAR_FLAME_LENGTH_MAX = 1.15;       // random length flicker, upper multiplier
+const CAR_FLAME_WIDTH_MIN = 0.7;         // random width multiplier
+const CAR_FLAME_WIDTH_MAX = 1.25;        // random width multiplier
+const CAR_FLAME_OTHER_SIDE = 0.43;       // weaker pipe vs stronger, about a 30/70 split
+const CAR_FLAME_HEIGHT_MIN = 0.03;       // each flame re-rolls its length this often, seconds
+const CAR_FLAME_HEIGHT_MAX = 0.06;
+const CAR_FLAME_POP_TIME = 0.12;         // seconds; pop when letting off the gas
+const CAR_FLAME_POP_LENGTH = 0.55;       // pop length at its beginning
+const CAR_FLAME_POP_COOLDOWN = 0.25;     // seconds before another release pop
+const CAR_FLAME_START_TIME = 0.45;       // seconds; burst when the race starts
+const CAR_FLAME_START_LENGTH = 1.0;      // length of the starting burst
+
 const CAR_FILL_BRIGHTNESS = 0.4;       // body fill brightness relative to the car color
 
 // Scratch polygons (local frames), reused every frame
@@ -45,10 +63,9 @@ function _ctShadowColors(fill) {
 
 
 // Model parts from js/car_vec.js. Points are flat [x0, y0, ...] relative to the part anchor.
-const _carModelPolys = typeof WeakMap === 'function' ? new WeakMap() : null;
-
 // Body parts only; parts named tire_* are used for tire positions.
 let _carModelSrc = null, _carModelBody = [], _carModelTires = {};
+let _carModelFlames = [], _carFlameLeft = null, _carFlameRight = null;
 
 function _carModelSplit() {
   const src = (typeof car !== 'undefined' && car && car.parts) ? car.parts : null;
@@ -56,13 +73,33 @@ function _carModelSplit() {
   _carModelSrc = src;
   _carModelBody = [];
   _carModelTires = {};
+  _carModelFlames = [];
+  _carFlameLeft = null;
+  _carFlameRight = null;
   if (!src) return;
   for (let i = 0; i < src.length; i++) {
     const part = src[i];
     const name = String(part.name || '');
     if (name.indexOf('tire_') === 0) _carModelTires[name.slice(5)] = part;
-    else _carModelBody.push(part);
+    else if (name.indexOf('exhaust_') === 0 || name.indexOf('flame') === 0) {
+      _carModelFlames.push(part);
+      if ((part.y || 0) < 0) {
+        if (!_carFlameLeft) _carFlameLeft = part;
+      } else if (!_carFlameRight) _carFlameRight = part;
+    } else _carModelBody.push(part);
   }
+}
+
+function drawCutoutFlames(v, list) {
+  const flames = carFlameParts();
+  if (!flames.length) return;
+  v.setHeight(flames[0].z || 0);
+  for (let i = 0; i < list.length; i++) list[i].drawExhaustFlames(v);
+}
+
+function carFlameParts() {
+  _carModelSplit();
+  return _carModelFlames;
 }
 
 function carModelParts() {
@@ -103,75 +140,12 @@ function carTireHeight() {
   return CAR_TIRE_HEIGHT;
 }
 
-function carModelPoly(part) {
-  if (_carModelPolys && _carModelPolys.has(part)) return _carModelPolys.get(part);
-  const pts = [];
-  const src = part.points || [];
-  for (let i = 0; i + 1 < src.length; i += 2) pts.push({ x: src[i], y: src[i + 1] });
-  if (_carModelPolys) _carModelPolys.set(part, pts);
-  return pts;
-}
-
-function carModelColorVisible(color) {
-  if (!color || color === 'none') return false;
-  if (color[0] === '#' && color.length === 9 && color.slice(7).toLowerCase() === '00') return false;
-  return true;
-}
-
-// lines has one flag per outline edge when present.
-function strokeCarModelPart(v, part, color, lw) {
-  const pts = carModelPoly(part);
-  if (pts.length < 2 || !carModelColorVisible(color)) return;
-  const flags = part.lines;
-  if (!flags || flags.length !== pts.length) {
-    v.strokePolyline(pts, color, lw, { closed: true, join: 'miter' });
-    return;
-  }
-  const n = pts.length;
-  let all = true;
-  for (let i = 0; i < n; i++) if (!flags[i]) all = false;
-  if (all) {
-    v.strokePolyline(pts, color, lw, { closed: true, join: 'miter' });
-    return;
-  }
-  // Start after a hidden edge so a visible run that crosses the start stays one stroke.
-  let start = 0;
-  while (start < n && flags[start]) start++;
-  let i = (start + 1) % n;
-  let seen = 0;
-  while (seen < n) {
-    if (!flags[i]) { i = (i + 1) % n; seen++; continue; }
-    const run = [pts[i]];
-    while (seen < n && flags[i]) {
-      run.push(pts[(i + 1) % n]);
-      i = (i + 1) % n;
-      seen++;
-    }
-    if (run.length >= 2) v.strokePolyline(run, color, lw, { closed: false, join: 'miter' });
-  }
-}
-
-// Draw one model part with its anchor at the current transform origin.
-// opts { fill, line } optionally overrides the part's exported colors.
-function drawCarModelPartShape(v, part, opts, lineScale, markOnly) {
-  const pts = carModelPoly(part);
-  if (pts.length < 3) return;
-  const lw = (part.lineWidth || 1) * (lineScale || 1);
-  const fill = markOnly ? '#000000' : (opts && opts.fill != null ? opts.fill : part.fill);
-  const line = opts && opts.line != null ? opts.line : part.line;
-  if (carModelColorVisible(fill) || markOnly) v.fillPolygon(pts, fill);
-  strokeCarModelPart(v, part, line, lw);
-}
-
-// Draw one part alone, with its anchor at (x, y), rotated by angle radians.
-function drawCarModelPartAt(v, part, x, y, angle, opts, lineScale) {
-  if (!part) return;
-  v.save();
-  v.translate(x, y);
-  v.rotate(angle || 0);
-  drawCarModelPartShape(v, part, opts, lineScale, false);
-  v.restore();
-}
+// Keep the existing car names for the shared model drawing helpers.
+const carModelPoly = vecModelPoly;
+const carModelColorVisible = vecModelColorVisible;
+const strokeCarModelPart = vecModelStrokePart;
+const drawCarModelPartShape = drawVecModelPartShape;
+const drawCarModelPartAt = drawVecModelPartAt;
 
 function carModelLevels() {
   const levels = [];
@@ -264,7 +238,6 @@ class Car {
     this.isPlayerControlled = false;
     
     this.lastCloudSpawn = 0;
-    this.cloudSpawnInterval = .2;
     
     this.lastSparkSpawn = 0;
     this.sparkSpawnInterval = 0.05;
@@ -563,6 +536,7 @@ class Car {
     this.velocityAngle = result.speed > 0 ? result.angle : this.angle; // Preserve angle at 0 speed    
     
     this.spawnTireMark(deltaTimeSeconds);    
+    this.updateExhaustFlames(deltaTimeSeconds);
     this.spawnCloud(deltaTimeSeconds);    
     this.spawnSparks(deltaTimeSeconds);
 
@@ -825,6 +799,7 @@ class Car {
 
       // Model parts, low to high. Tires stay code-built.
       const parts = carModelParts();
+      this.drawExhaustFlames(v, lineScale);
       for (let i = 0; i < parts.length; i++) {
         const part = parts[i];
         this._ctBeginLocal(v);
@@ -1042,20 +1017,126 @@ class Car {
     return null;
   }
 
-  spawnCloud(deltaTimeSeconds) {
-    if( this.accelleration<=1){ return; }
-    let interval = Math.max( this.cloudSpawnInterval / this.accelleration, .1 );
-    
-    // Check if it's time to spawn a new cloud        
-    if (gameElapsedTime - this.lastCloudSpawn >= interval) {
-      // Spawn cloud at car's rear
-      const rearOffset = -this.width / 2;
-      const cloudX = this.x + Math.cos(this.angle) * rearOffset;
-      const cloudY = this.y + Math.sin(this.angle) * rearOffset;
-      
-      bgEffects.push(new Cloud(cloudX, cloudY, this.angle, performance.now()));
-      this.lastCloudSpawn = gameElapsedTime;
+  exhaustEngineIntensity() {
+    // Power-curve push (gas already included) relative to base acceleration.
+    return this.baseAcceleration > 0 ? clamp((this.accelleration || 0) / this.baseAcceleration, 0, 1) : 0;
+  }
+
+  updateExhaustFlames(dt) {
+    if (this.dead || !(dt > 0) || carFlameParts().length === 0) return;
+    if (this.flameSide === undefined) {
+      this.flameSide = Math.random() < 0.5 ? -1 : 1;
+      this.flameFlicker = 0;
+      this.flameHeightTimer = 0;
+      this.flameLenL = 1;
+      this.flameLenR = 1;
+      this.flameWidthL = 1;
+      this.flameWidthR = 1;
+      this.flamePop = 0;
+      this.flamePopSide = -1;
+      this.flamePopCooldown = 0;
+      this.flameStart = 0;
+      this.flamePrevGas = 0;
     }
+    this.flamePop = Math.max(0, this.flamePop - dt);
+    this.flamePopCooldown = Math.max(0, this.flamePopCooldown - dt);
+    if (this.flamePendingStart) {
+      this.flamePendingStart = false;
+      this.flameStart = CAR_FLAME_START_TIME;
+    } else {
+      this.flameStart = Math.max(0, this.flameStart - dt);
+    }
+
+    const gas = this.gas || 0;
+    if (this.flamePrevGas >= 0.3 && gas <= 0.1 && this.flamePopCooldown <= 0) {
+      this.flamePopSide = -this.flamePopSide;
+      this.flamePop = CAR_FLAME_POP_TIME;
+      this.flamePopCooldown = CAR_FLAME_POP_COOLDOWN;
+    }
+    // Keep the previous pressed state through small analog changes.
+    if (gas >= 0.3 || gas <= 0.1) this.flamePrevGas = gas;
+
+    this.flameFlicker -= dt;
+    if (this.flameFlicker <= 0) {
+      this.flameSide = -this.flameSide;
+      this.flameFlicker = CAR_FLAME_FLICKER_MIN + Math.random() * (CAR_FLAME_FLICKER_MAX - CAR_FLAME_FLICKER_MIN);
+    }
+    // Both flames flicker in height and width on their own, faster than the side swap.
+    this.flameHeightTimer -= dt;
+    if (this.flameHeightTimer <= 0) {
+      this.flameHeightTimer = CAR_FLAME_HEIGHT_MIN + Math.random() * (CAR_FLAME_HEIGHT_MAX - CAR_FLAME_HEIGHT_MIN);
+      const lenSpan = CAR_FLAME_LENGTH_MAX - CAR_FLAME_LENGTH_MIN;
+      const widSpan = CAR_FLAME_WIDTH_MAX - CAR_FLAME_WIDTH_MIN;
+      this.flameLenL = CAR_FLAME_LENGTH_MIN + Math.random() * lenSpan;
+      this.flameLenR = CAR_FLAME_LENGTH_MIN + Math.random() * lenSpan;
+      this.flameWidthL = CAR_FLAME_WIDTH_MIN + Math.random() * widSpan;
+      this.flameWidthR = CAR_FLAME_WIDTH_MIN + Math.random() * widSpan;
+    }
+  }
+
+  startExhaustFlames() {
+    _carModelSplit();
+    if (!_carModelFlames.length || this.dead) return;
+    this.flamePendingStart = true;
+  }
+
+  drawExhaustFlames(v, lineScale = 1) {
+    if (this.dead || this.flameSide === undefined) return;
+    const flames = carFlameParts();
+    const intensity = this.exhaustEngineIntensity();
+    const base = intensity >= CAR_FLAME_MIN_INTENSITY ? intensity * CAR_FLAME_LENGTH : 0;
+    const start = this.flameStart > 0 ? CAR_FLAME_START_LENGTH * (this.flameStart / CAR_FLAME_START_TIME) : 0;
+    const pop = this.flamePop > 0 ? CAR_FLAME_POP_LENGTH * (this.flamePop / CAR_FLAME_POP_TIME) : 0;
+    if (base <= 0 && start <= 0 && pop <= 0) return;
+
+    for (let i = 0; i < flames.length; i++) {
+      const part = flames[i];
+      const side = (part.y || 0) < 0 ? -1 : 1;
+      const active = side === this.flameSide;
+      const flick = side < 0 ? this.flameLenL : this.flameLenR;
+      let length = Math.max(base, start) * flick * (active ? 1 : CAR_FLAME_OTHER_SIDE);
+      if (side === this.flamePopSide) length = Math.max(length, pop);
+      if (length <= 0.01) continue;
+      const width = side < 0 ? this.flameWidthL : this.flameWidthR;
+      this._ctBeginLocal(v);
+      // The anchor is the base of the flame on the body; points extend from it.
+      v.translate(part.x || 0, part.y || 0);
+      v.scale(length, width);
+      drawCarModelPartShape(v, part, null, lineScale, false);
+      v.restore();
+    }
+  }
+
+  spawnCloud(deltaTimeSeconds) {
+    if (this.dead || !(deltaTimeSeconds > 0)) return;
+    // Smoke and flames show the engine actually pushing. None at top speed or off the gas.
+    const intensity = this.exhaustEngineIntensity();
+    if (intensity < EXHAUST_MIN_INTENSITY) {
+      this.exhaustTimer = undefined;
+      return;
+    }
+    const rate = EXHAUST_RATE_CRUISE + (EXHAUST_RATE_ACCEL - EXHAUST_RATE_CRUISE) * intensity;
+
+    if (this.exhaustTimer === undefined) {
+      this.exhaustTimer = Math.random() / rate;
+      this.exhaustPipe = Math.random() < 0.5 ? -1 : 1;
+    }
+    this.exhaustTimer -= deltaTimeSeconds;
+    if (this.exhaustTimer > 0) return;
+
+    // Alternate pipes; randomized intervals keep cars and pipes out of sync.
+    const angle = this.bodyAngle;
+    _carModelSplit();
+    const pipe = this.exhaustPipe < 0 ? _carFlameLeft : _carFlameRight;
+    const lx = pipe ? (pipe.x || 0) : EXHAUST_PIPE_X;
+    const ly = pipe ? (pipe.y || 0) : EXHAUST_PIPE_Y * this.exhaustPipe;
+    const cs = Math.cos(angle), sn = Math.sin(angle);
+    const cloudX = this.x + cs * lx - sn * ly;
+    const cloudY = this.y + sn * lx + cs * ly;
+    bgEffects.push(new Cloud(cloudX, cloudY, angle, performance.now(), this, intensity));
+    this.exhaustPipe = -this.exhaustPipe;
+    this.lastCloudSpawn = gameElapsedTime;
+    this.exhaustTimer = (1 / rate) * (1 + (Math.random() * 2 - 1) * EXHAUST_RATE_JITTER);
   }
 
   spawnTireMark(deltaTimeSeconds) {

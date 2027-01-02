@@ -30,7 +30,7 @@ const CAMERA_PRESETS = [
   { name: 'Medium',   pitchDeg: 40, carOffset: CAMERA_TILT_CAR_Y_OFFSET },
   { name: 'Strong',   pitchDeg: 55, carOffset: CAMERA_TILT_CAR_Y_OFFSET * 1.15 },
   // Appended to preserve previously saved preset indexes.
-  { name: 'Speed',    pitchDeg: 70, carOffset: CAMERA_TILT_CAR_Y_OFFSET * 1.15, speedBased: true }
+  { name: 'Speed',    pitchDeg: 50, carOffset: CAMERA_TILT_CAR_Y_OFFSET * 1.15, speedBased: true }
 ];
 const CAMERA_DEFAULT_PRESET = 4;
 const CAMERA_SPEED_TILT_TIME = 0.45; // seconds; exponential smoothing time constant
@@ -45,12 +45,13 @@ class Camera {
     this.maxZoom = 4;
     this.offsetX = 0;
     this.offsetY = 0;
-    this.cameraLock = getLocalStorage('racierCameraLock', true, v => v === 'true');
+    // Every page load starts at the default camera; changes still carry between races.
+    this.cameraLock = true;
     this.speedPitchDeg = 0;
-    this.presetIndex = getLocalStorage('racierCameraPreset', CAMERA_DEFAULT_PRESET, v => {
-      const n = parseInt(v, 10);
-      return (isFinite(n) && n >= 0 && n < CAMERA_PRESETS.length) ? n : CAMERA_DEFAULT_PRESET;
-    });
+    this.presetIndex = CAMERA_DEFAULT_PRESET;
+    localStorage.setItem('racierCameraLock', 'true');
+    localStorage.setItem('racierCameraPreset', String(CAMERA_DEFAULT_PRESET));
+    localStorage.setItem('racierZoomLevel', '3');
     this._vpMat = new Float32Array(16);
     
     this.titleZoom=0;

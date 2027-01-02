@@ -40,18 +40,6 @@ let trackMesh = null;
 let trackMarksLayer = null;
 
 // Pre-sampled reusable vector shapes (curves sampled once at startup)
-const CLOUD_POINTS = vgl.path()
-  .moveTo(0.57, -2.18)
-  .quadraticCurveTo(-0.29, -3.60, -1.22, -2.11, 8)
-  .quadraticCurveTo(-3.25, -2.46, -2.38, -0.44, 8)
-  .quadraticCurveTo(-4.25, 1.01, -2.12, 1.50, 8)
-  .quadraticCurveTo(-1.75, 3.22, -0.29, 2.40, 8)
-  .quadraticCurveTo(1.21, 3.54, 1.50, 1.98, 8)
-  .quadraticCurveTo(3.42, 1.67, 2.46, 0.35, 8)
-  .quadraticCurveTo(3.75, -0.85, 2.07, -1.47, 8)
-  .quadraticCurveTo(1.91, -2.97, 0.57, -2.18, 8)
-  .closePath().points;
-
 const BUSH_POINTS = vgl.path()
   .moveTo(-3.39, -2.05)
   .quadraticCurveTo(-7.73, -1.89, -4.43, 1.02, 8)

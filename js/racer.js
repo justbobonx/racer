@@ -1022,6 +1022,7 @@ function releasePlayerControl() {
 // Player control and camera choice carried from one race to the next.
 // Indexes are into allCars; driveIndex -1 means the AI has every car.
 let keptRaceView = null;
+const START_FOLLOW_CAR = 4;  // first race: AI drives every car and the camera follows cars[START_FOLLOW_CAR]
 
 function rememberRaceView() {
   if (!allCars || allCars.length === 0 || raceState.state === 'over') return;
@@ -1039,12 +1040,14 @@ function rememberRaceView() {
 function restoreRaceView() {
   const kept = keptRaceView;
   const keptDriver = kept && kept.driveIndex >= 0 ? allCars[kept.driveIndex] : null;
-  const spectating = !!kept && kept.driveIndex < 0;
+  // First race starts spectating (all AI); later races keep the last choice
+  const spectating = !kept || kept.driveIndex < 0;
   let followCar = null;
 
   if (spectating && allCars[playerCarIndex]) {
     handOverToAI();
-    followCar = (kept.followIndex >= 0 && allCars[kept.followIndex]) || cars[0];
+    const followIndex = kept ? kept.followIndex : START_FOLLOW_CAR;
+    followCar = (followIndex >= 0 && allCars[followIndex]) || cars[0];
     if (followCar) zoomCari = cars.indexOf(followCar);
   } else {
     if (keptDriver && kept.driveIndex !== dummyCarIndex) playerCarIndex = kept.driveIndex;
@@ -1470,6 +1473,8 @@ function drawCutoutCars(v) {
     v.setStencilMode('off');
   }
 
+  if (shadows) drawExhaustShadows(v);
+
   // --- Cutouts, low to high ---
   // tires
   v.setHeight(carTireHeight());
@@ -1487,12 +1492,21 @@ function drawCutoutCars(v) {
   // bushes
   drawWorldMeshes(v, 'low', BUSH_HEIGHT);
 
+  drawExhaustSmoke(v, 0);
+
   // walls, then model parts (wall height sits between tires and bodies)
   drawWorldMeshes(v, 'wall', WALL_HEIGHT);
+  // Flames have their own colors and cast no shadows; car bodies cover their bases.
+  drawCutoutFlames(v, list);
   const levels = carModelLevels();
   const parts = carModelParts();
+  let midSmokeDrawn = false;
   for (let li = 0; li < levels.length; li++) {
     const z = levels[li];
+    if (!midSmokeDrawn && z >= EXHAUST_MID_Z) {
+      drawExhaustSmoke(v, 1);
+      midSmokeDrawn = true;
+    }
     v.setHeight(z);
     for (let p = 0; p < parts.length; p++) {
       if ((parts[p].z || 0) !== z) continue;
@@ -1511,6 +1525,9 @@ function drawCutoutCars(v) {
       v.setStencilMode('off');
     }
   }
+
+  if (!midSmokeDrawn) drawExhaustSmoke(v, 1);
+  drawExhaustSmoke(v, 2);
 
   // trees above cars
   drawWorldMeshes(v, 'tree', TREE_HEIGHT);
@@ -1568,7 +1585,10 @@ function render() {
   vgl.useLayer('fx');
   vgl.useLayer('fx');
   // Effects, pickups, bullets, sparks, explosions (glow via 'fx' bloom pass)
-  bgEffects.forEach(eff => eff.draw(vgl));
+  for (let i = 0; i < bgEffects.length; i++) {
+    const eff = bgEffects[i];
+    if (!(eff instanceof Cloud)) eff.draw(vgl); // exhaust smoke is drawn in height bands
+  }
   bgObjects.forEach(obj => obj.draw(vgl));
   fgObjects.forEach(obj => obj.draw(vgl));
   fgEffects.forEach(eff => eff.draw(vgl));

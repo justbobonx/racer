@@ -184,6 +184,7 @@ class RaceState {
           if (this.countdownPhase === 4) {
             this.greenFadeStart = gameElapsedTime;
             this.state = 'running';
+            for (let i = 0; i < cars.length; i++) cars[i].startExhaustFlames();
           }
       }
     }

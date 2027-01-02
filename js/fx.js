@@ -1,29 +1,150 @@
+// Exhaust smoke tuning. Pipe offsets are in the car's local frame (x forward).
+const EXHAUST_PIPE_X = -8.2;             // fallback pipe position when the car file has no flames
+const EXHAUST_PIPE_Y = 2.8;              // fallback distance of each pipe to the left or right
+const EXHAUST_START_SCALE = 0.15;        // about 2-3 units across at birth
+const EXHAUST_END_SCALE = 0.50;          // about 7-10 units across at the end
+const EXHAUST_START_Z = null;            // null starts at the current tire height
+const EXHAUST_END_Z = 6;                 // height reached at end of life
+const EXHAUST_LIFE_MIN = 0.6;            // seconds
+const EXHAUST_LIFE_MAX = 0.8;            // seconds
+const EXHAUST_RATE_CRUISE = 0;           // puffs per second at the lightest push (0 = rate follows the push only)
+const EXHAUST_MIN_INTENSITY = 0.05;      // push below this fraction of base acceleration makes no smoke
+const EXHAUST_RATE_ACCEL = 11;           // total puffs per second under hard acceleration
+const EXHAUST_RATE_JITTER = 0.2;         // random variation of the interval between puffs
+const EXHAUST_ACCEL_SIZE = 1.1;          // size multiplier under hard acceleration
+const EXHAUST_CRUISE_ALPHA = 0.7;        // opacity multiplier while cruising
+const EXHAUST_ACCEL_FILL = '#aaaaaa33';  // darker, denser fill under hard acceleration
+const EXHAUST_ACCEL_LINE = '#c4c4c4ff';  // darker line under hard acceleration
+const EXHAUST_BACK_DRIFT = 5;            // initial backward speed relative to the car
+const EXHAUST_CAR_MOTION = 0.12;         // fraction of the car's velocity carried by a puff
+const EXHAUST_DRAG = 2.0;                // per second; slows the puff's drift
+const EXHAUST_SPIN = 0.8;                // maximum random spin, radians per second
+const EXHAUST_LINE_WIDTH = 0.45;         // approximate outline width in world units
+const EXHAUST_SHADOW_ALPHA = 0.12;       // faint neutral black ground shadow
+const EXHAUST_LOW_Z = 1.5;               // low band: drawn after tires, before car bodies
+const EXHAUST_MID_Z = 3.5;               // middle band: drawn among the car layers
+const EXHAUST_HIGH_Z = 6;                // high band: drawn above cars and walls, below trees
+const EXHAUST_LOW_LIMIT = 2.5;           // puffs below this height use the low band
+const EXHAUST_HIGH_LIMIT = 4.7;          // puffs at or above this height use the high band
+
+const _exhaustCloudNames = ['cloud1', 'cloud2', 'cloud3'];
+let _exhaustCloudSource = null;
+let _exhaustCloudParts = [];
+const _exhaustShadowColors = [];
+for (let i = 0; i <= 16; i++) _exhaustShadowColors.push([0, 0, 0, EXHAUST_SHADOW_ALPHA * i / 16]);
+
+function exhaustCloudParts() {
+  const src = (typeof clouds !== 'undefined' && clouds && clouds.parts) ? clouds.parts : null;
+  if (src !== _exhaustCloudSource) {
+    _exhaustCloudSource = src;
+    _exhaustCloudParts = [];
+    if (src) {
+      for (let i = 0; i < _exhaustCloudNames.length; i++) {
+        for (let j = 0; j < src.length; j++) {
+          if (src[j].name === _exhaustCloudNames[i]) {
+            _exhaustCloudParts.push(src[j]);
+            break;
+          }
+        }
+      }
+    }
+  }
+  return _exhaustCloudParts;
+}
+const _exhaustAccelOpts = { fill: EXHAUST_ACCEL_FILL, line: EXHAUST_ACCEL_LINE };
+
 class Cloud {
-  constructor(x, y, angle, spawnTime) {
+  constructor(x, y, angle, spawnTime, c, intensity) {
     this.x = x;
     this.y = y;
-    this.angle = angle;
+    this.angle = Math.random() * PI2;
+    this.spin = (Math.random() * 2 - 1) * EXHAUST_SPIN;
     this.spawnTime = spawnTime;
-    this.lifetime = .4;
+    this.lifetime = EXHAUST_LIFE_MIN + Math.random() * (EXHAUST_LIFE_MAX - EXHAUST_LIFE_MIN);
     this.curtime = this.lifetime;
-    this.scale = 1;
+    const parts = exhaustCloudParts();
+    this.part = parts.length ? parts[Math.min(parts.length - 1, Math.floor(Math.random() * parts.length))] : null;
+    const hard = intensity || 0;
+    this.size = 1 + (EXHAUST_ACCEL_SIZE - 1) * hard;
+    this.scale = EXHAUST_START_SCALE * this.size;
+    this.startZ = EXHAUST_START_Z === null ? carTireHeight() : EXHAUST_START_Z;
+    this.z = this.startZ;
+    this.hard = hard >= 0.5;
+    this.opacity = this.hard ? 1 : EXHAUST_CRUISE_ALPHA;
+    this.alpha = this.opacity;
+    const move = c && (typeof c.velocityAngle === 'number') ? c.velocityAngle : angle;
+    const carry = c ? Math.max(0, c.currentSpeed || 0) * EXHAUST_CAR_MOTION : 0;
+    this.vx = Math.cos(move) * carry - Math.cos(angle) * EXHAUST_BACK_DRIFT;
+    this.vy = Math.sin(move) * carry - Math.sin(angle) * EXHAUST_BACK_DRIFT;
   }
 
   update(deltaTimeSeconds) {
-    this.curtime-=deltaTimeSeconds;
-    const progress = 1 - this.curtime / this.lifetime;
-    this.scale = Math.max(0, 1 - progress);
-    return this.scale > 0;
+    this.curtime -= deltaTimeSeconds;
+    if (!(this.curtime > 0)) return false;
+    const p = 1 - this.curtime / this.lifetime;
+    this.x += this.vx * deltaTimeSeconds;
+    this.y += this.vy * deltaTimeSeconds;
+    const drag = Math.exp(-EXHAUST_DRAG * deltaTimeSeconds);
+    this.vx *= drag;
+    this.vy *= drag;
+    this.angle += this.spin * deltaTimeSeconds;
+    const grow = 1 - (1 - p) * (1 - p);
+    this.scale = (EXHAUST_START_SCALE + (EXHAUST_END_SCALE - EXHAUST_START_SCALE) * grow) * this.size;
+    this.z = this.startZ + (EXHAUST_END_Z - this.startZ) * p;
+    this.alpha = this.opacity * (1 - p);
+    return true;
+  }
+
+  band() {
+    return this.z < EXHAUST_LOW_LIMIT ? 0 : (this.z < EXHAUST_HIGH_LIMIT ? 1 : 2);
   }
 
   draw(v) {
+    if (!this.part) return;
+    const lw = EXHAUST_LINE_WIDTH / this.scale / (this.part.lineWidth || 1);
+    drawVecModelPartAt(v, this.part, this.x, this.y, this.angle,
+      this.hard ? _exhaustAccelOpts : null, lw, this.scale, this.alpha);
+  }
+
+  drawShadow(v) {
+    if (!this.part) return;
+    const color = _exhaustShadowColors[Math.round(clamp(this.alpha, 0, 1) * 16)];
+    const len = this.z * SHADOW_OFFSET_PER_HEIGHT;
     v.save();
-    v.translate(this.x, this.y);
+    v.translate(this.x - Math.cos(TREE_LIGHT_ANGLE) * len, this.y - Math.sin(TREE_LIGHT_ANGLE) * len);
     v.rotate(this.angle);
     v.scale(this.scale, this.scale);
-    v.fillPolygon(CLOUD_POINTS, '#cccccc33');
-    v.strokePolyline(CLOUD_POINTS, '#cccccc99', 1, { closed: true, join: 'bevel' });
+    // Cloud outlines are concave, unlike the polygons used by the car shadow helper.
+    v.fillPolygon(vecModelPoly(this.part), color);
     v.restore();
+  }
+}
+
+function drawExhaustSmoke(v, band) {
+  let heightSet = false;
+  for (let i = 0; i < bgEffects.length; i++) {
+    const e = bgEffects[i];
+    if (e instanceof Cloud && e.band() === band) {
+      if (!heightSet) {
+        v.setHeight(band === 0 ? EXHAUST_LOW_Z : (band === 1 ? EXHAUST_MID_Z : EXHAUST_HIGH_Z));
+        heightSet = true;
+      }
+      e.draw(v);
+    }
+  }
+}
+
+function drawExhaustShadows(v) {
+  let heightSet = false;
+  for (let i = 0; i < bgEffects.length; i++) {
+    const e = bgEffects[i];
+    if (e instanceof Cloud) {
+      if (!heightSet) {
+        v.setHeight(0);
+        heightSet = true;
+      }
+      e.drawShadow(v);
+    }
   }
 }
 
