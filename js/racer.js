@@ -391,9 +391,64 @@ function complementRanges(ranges, total, isLoop) {
   return out;
 }
 
+// Lane info kept from the last road build, indexed like centerPoints.
+// Each side (center line to a wall) is one lane, or two where its mid line is on.
+let trackLanes = null;
+
+function storeTrackLanes(samples, sides) {
+  const n = samples.n;
+  const count = new Array(n);
+  const outerDir = new Array(n), innerDir = new Array(n);
+  for (let i = 0; i < n; i++) {
+    count[i] = 2 + (sides[0][i] ? 1 : 0) + (sides[1][i] ? 1 : 0);
+    const c = samples.center[i];
+    const o = samples.outerMid[i], q = samples.innerMid[i];
+    const ol = Math.hypot(o.x - c.x, o.y - c.y) || 1;
+    const il = Math.hypot(q.x - c.x, q.y - c.y) || 1;
+    outerDir[i] = { x: (o.x - c.x) / ol, y: (o.y - c.y) / ol };
+    innerDir[i] = { x: (q.x - c.x) / il, y: (q.y - c.y) / il };
+  }
+  trackLanes = {
+    n, isLoop: samples.isLoop, count, center: samples.center,
+    outerHalf: samples.outerHalf, innerHalf: samples.innerHalf,
+    outerSplit: sides[0], innerSplit: sides[1], outerDir, innerDir
+  };
+}
+
+function laneIndex(i) {
+  if (!trackLanes) return -1;
+  const n = trackLanes.n;
+  if (trackLanes.isLoop) return ((i % n) + n) % n;
+  return Math.max(0, Math.min(n - 1, i));
+}
+
+// 2, 3 or 4 lanes at center point i (2 when lanes are unknown).
+function laneCountAt(i) {
+  const k = laneIndex(i);
+  return k < 0 ? 2 : trackLanes.count[k];
+}
+
+// Lane centers across the road at center point i, outer wall side first.
+// Each is { x, y, side } with side 'outer' or 'inner'.
+function laneCentersAt(i) {
+  const k = laneIndex(i);
+  if (k < 0) return [];
+  const L = trackLanes, c = L.center[k];
+  const out = [];
+  const addSide = (half, split, dir, side, list) => {
+    const fracs = split ? [0.25, 0.75] : [0.5];
+    for (const f of fracs) list.push({ x: c.x + dir.x * half * f, y: c.y + dir.y * half * f, side });
+  };
+  const outer = [], inner = [];
+  addSide(L.outerHalf[k], L.outerSplit[k], L.outerDir[k], 'outer', outer);
+  addSide(L.innerHalf[k], L.innerSplit[k], L.innerDir[k], 'inner', inner);
+  return outer.reverse().concat(inner);
+}
+
 function drawLaneLines() {
   const dashStyle = { closed: false, dash: LANE_DASH, cap: 'round', join: 'bevel' };
   const solidStyle = { closed: false, cap: 'round', join: 'bevel' };
+  trackLanes = null;
   if (!centerPoints || !outerPoints || !innerPoints || centerPoints.length < 2) {
     if (centerPoints) vgl.strokePolyline(centerPoints, LANE_CENTER_COLOR, LANE_LINE_WIDTH, dashStyle);
     return null;
@@ -406,6 +461,7 @@ function drawLaneLines() {
     laneSideStates(samples.outerHalf, samples),
     laneSideStates(samples.innerHalf, samples)
   ];
+  storeTrackLanes(samples, sides);
   const sideLines = [samples.outerMid, samples.innerMid];
   const info = { samples, sides, midRuns: [[], []], solidRanges: [], dashedRanges: [] };
 
@@ -1270,7 +1326,43 @@ function update(deltaTimeSeconds) {
   //actionCam(deltaTimeSeconds);
 }
 
-function spawnPickup() {  
+// Pickups sit dead center in a random lane, away from tight curves.
+const PICKUP_SPACING = 300;        // min distance between pickups
+const PICKUP_MAX_TURN = 0.35;      // radians of road turn across nearby points that counts as too tight
+
+function pickupSpotClear(x, y) {
+  for (const obj of bgObjects) {
+    if (obj instanceof PickupItem && Math.hypot(obj.x - x, obj.y - y) < PICKUP_SPACING) return false;
+  }
+  return true;
+}
+
+function spawnPickup() {
+  if (trackLanes && centerPoints && centerPoints.length > 4) {
+    const n = trackLanes.n;
+    // Same 5 tries as the old spawner: on a crowded track most fail the spacing
+    // check, which is what keeps the mid-race respawns from piling up.
+    for (let tries = 5; tries > 0; tries--) {
+      const i = Math.floor(Math.random() * n);
+      const a = centerPoints[laneIndex(i - 2)], b = centerPoints[laneIndex(i + 2)];
+      if (!a || !b) continue;
+      const turn = Math.abs(angleDiff(b.angleToNext || 0, a.angleToNext || 0));
+      if (turn > PICKUP_MAX_TURN) continue;
+      const lanes = laneCentersAt(i);
+      if (!lanes.length) continue;
+      const lane = lanes[Math.floor(Math.random() * lanes.length)];
+      if (!pickupSpotClear(lane.x, lane.y)) continue;
+      const type = Math.random() < 0.6 ? 'health' : 'ammo';
+      bgObjects.push(new PickupItem(lane.x, lane.y, centerPoints[laneIndex(i)].angleToNext, type));
+      return;
+    }
+    return;
+  }
+  spawnPickupNearEdge();
+}
+
+// Old placement near a wall, used only when lane info is missing.
+function spawnPickupNearEdge() {
   for( var tries=5; tries>0; tries-- )
   {
     // Choose inner or outer edge randomly

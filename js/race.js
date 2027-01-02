@@ -4,8 +4,8 @@ class PickupItem {
     this.y = y;
     this.roadAngle = roadAngle;
     this.type = type;
-    this.width = 18;
-    this.height = 18;
+    this.width = 36;
+    this.height = 36;
     this.spawnTime = gameElapsedTime;
     this.lifetime = 60;
     this.opacity = 1.0;
@@ -60,13 +60,13 @@ class PickupItem {
     v.scale(size / this.width, size / this.height);
 
     v.fillCircle(0, 0, this.width / 2, this.bodyColor, { glow: { color: this.color, radius: 4 } });
-    v.strokeCircle(0, 0, this.width / 2, this.color, 2);
+    v.strokeCircle(0, 0, this.width / 2, this.color, 3);
 
     const iconSize = this.width * 0.5;
     switch (this.type) {
       case 'health':
-        v.line(-iconSize / 2, 0, iconSize / 2, 0, this.color, 3);
-        v.line(0, -iconSize / 2, 0, iconSize / 2, this.color, 3);
+        v.line(-iconSize / 2, 0, iconSize / 2, 0, this.color, 5);
+        v.line(0, -iconSize / 2, 0, iconSize / 2, this.color, 5);
         break;
 
       case 'ammo': {
@@ -81,14 +81,14 @@ class PickupItem {
           .lineTo(-rectWidth / 2, rectHeight / 2)
           .closePath().points;
         v.fillPolygon(bulletPts, '#333333');
-        v.strokePolyline(bulletPts, this.color, 2, { closed: true, join: 'bevel' });
+        v.strokePolyline(bulletPts, this.color, 3, { closed: true, join: 'bevel' });
         break;
       }
     }
 
     v.restore();
 
-    const arrowDistance = 60;
+    const arrowDistance = 70;
     const arrowX = this.x - Math.cos(this.roadAngle) * arrowDistance;
     const arrowY = this.y - Math.sin(this.roadAngle) * arrowDistance;
     const arrowSize = 12;
@@ -102,11 +102,12 @@ class PickupItem {
       { x: -arrowSize, y: arrowSize / 2 },
       { x: -arrowSize, y: -arrowSize / 2 }
     ];
-    v.fillConvexPolygon(arrowPts, this.bodyColor + '44');
-    v.strokePolyline(arrowPts, this.color + '66', 2, {
+    // Faded hint arrow
+    v.fillConvexPolygon(arrowPts, this.bodyColor + '1a');
+    v.strokePolyline(arrowPts, this.color + '2e', 2, {
       closed: true,
       join: 'bevel',
-      glow: { color: this.color, radius: 4 }
+      glow: { color: this.color + '33', radius: 3 }
     });
     v.restore();
   }
