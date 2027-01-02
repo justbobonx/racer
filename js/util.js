@@ -268,7 +268,7 @@ gt.addEventListener('keydown', (event) => {
     event.preventDefault();
     if (!event.repeat && typeof camera !== 'undefined' && camera) {
       const p = camera.cyclePreset();
-      showHudNotice(`Cam: ${p.name} (${p.pitchDeg} deg)`);
+      showHudNotice(`Cam: ${p.name} (${Math.round(camera.getPitchDeg())} deg)`);
     }
   } else if (event.key.toLowerCase() === 'h') {
     event.preventDefault();

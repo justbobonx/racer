@@ -3,27 +3,13 @@
 // Poster-board cutout cars: each part is a flat cutout at its own height.
 // ---------------------------------------------------------------------------
 const CAR_TIRE_HEIGHT = 1;
-const CAR_BODY_HEIGHT = 3;
-const CAR_ROOF_HEIGHT = 5;
-const CAR_FIN_HEIGHT = 4;
 
 const CAR_FILL_BRIGHTNESS = 0.4;       // body fill brightness relative to the car color
 
 // Scratch polygons (local frames), reused every frame
 const _ctTire = [];
-const _ctBody = [{ x: 0, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 0 }];
-const _ctRoof = [{ x: 0, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 0 }];
-const _ctFin = [{ x: 0, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 0 }];
 const _ctShadowCol = [0, 0, 0, SHADOW_ALPHA];
 const _ctRimCol = [0, 0, 0, SHADOW_ALPHA * SHADOW_RIM_ALPHA];
-
-function _ctRect(out, x, y, w, h) {
-  out[0].x = x;     out[0].y = y;
-  out[1].x = x + w; out[1].y = y;
-  out[2].x = x + w; out[2].y = y + h;
-  out[3].x = x;     out[3].y = y + h;
-  return out;
-}
 
 // Same outline as VecGL._roundedRectPoints
 function _ctRoundedRect(out, x, y, w, h, r) {
@@ -55,6 +41,171 @@ function _ctShadowColors(fill) {
   const r = c[0] * SHADOW_TINT, g = c[1] * SHADOW_TINT, b = c[2] * SHADOW_TINT;
   _ctShadowCol[0] = r; _ctShadowCol[1] = g; _ctShadowCol[2] = b; _ctShadowCol[3] = SHADOW_ALPHA;
   _ctRimCol[0] = r; _ctRimCol[1] = g; _ctRimCol[2] = b; _ctRimCol[3] = SHADOW_ALPHA * SHADOW_RIM_ALPHA;
+}
+
+
+// Model parts from js/car_vec.js. Points are flat [x0, y0, ...] relative to the part anchor.
+const _carModelPolys = typeof WeakMap === 'function' ? new WeakMap() : null;
+
+// Body parts only; parts named tire_* are used for tire positions.
+let _carModelSrc = null, _carModelBody = [], _carModelTires = {};
+
+function _carModelSplit() {
+  const src = (typeof car !== 'undefined' && car && car.parts) ? car.parts : null;
+  if (src === _carModelSrc) return;
+  _carModelSrc = src;
+  _carModelBody = [];
+  _carModelTires = {};
+  if (!src) return;
+  for (let i = 0; i < src.length; i++) {
+    const part = src[i];
+    const name = String(part.name || '');
+    if (name.indexOf('tire_') === 0) _carModelTires[name.slice(5)] = part;
+    else _carModelBody.push(part);
+  }
+}
+
+function carModelParts() {
+  _carModelSplit();
+  return _carModelBody;
+}
+
+// Tire center in the car's local frame. front: true/false, side: -1 = left, 1 = right.
+// Uses model parts tire_fl, tire_fr, tire_bl, tire_br when present.
+function carTireOffset(front, side, fallbackX, fallbackY, out) {
+  _carModelSplit();
+  const o = out || {};
+  const t = _carModelTires[(front ? 'f' : 'b') + (side < 0 ? 'l' : 'r')];
+  if (t) {
+    o.x = t.x || 0;
+    o.y = t.y || 0;
+  } else {
+    o.x = front ? fallbackX : -fallbackX;
+    o.y = side * fallbackY;
+  }
+  return o;
+}
+const _carTireOff = { x: 0, y: 0 };
+
+// Model tire part for a wheel, or null to use the built-in tire.
+function carTirePart(front, side) {
+  _carModelSplit();
+  return _carModelTires[(front ? 'f' : 'b') + (side < 0 ? 'l' : 'r')] || null;
+}
+
+// Height of the tire level: the model tires' z when above 0, else CAR_TIRE_HEIGHT.
+function carTireHeight() {
+  _carModelSplit();
+  for (const k in _carModelTires) {
+    const z = _carModelTires[k].z || 0;
+    if (z > 0) return z;
+  }
+  return CAR_TIRE_HEIGHT;
+}
+
+function carModelPoly(part) {
+  if (_carModelPolys && _carModelPolys.has(part)) return _carModelPolys.get(part);
+  const pts = [];
+  const src = part.points || [];
+  for (let i = 0; i + 1 < src.length; i += 2) pts.push({ x: src[i], y: src[i + 1] });
+  if (_carModelPolys) _carModelPolys.set(part, pts);
+  return pts;
+}
+
+function carModelColorVisible(color) {
+  if (!color || color === 'none') return false;
+  if (color[0] === '#' && color.length === 9 && color.slice(7).toLowerCase() === '00') return false;
+  return true;
+}
+
+// lines has one flag per outline edge when present.
+function strokeCarModelPart(v, part, color, lw) {
+  const pts = carModelPoly(part);
+  if (pts.length < 2 || !carModelColorVisible(color)) return;
+  const flags = part.lines;
+  if (!flags || flags.length !== pts.length) {
+    v.strokePolyline(pts, color, lw, { closed: true, join: 'miter' });
+    return;
+  }
+  const n = pts.length;
+  let all = true;
+  for (let i = 0; i < n; i++) if (!flags[i]) all = false;
+  if (all) {
+    v.strokePolyline(pts, color, lw, { closed: true, join: 'miter' });
+    return;
+  }
+  // Start after a hidden edge so a visible run that crosses the start stays one stroke.
+  let start = 0;
+  while (start < n && flags[start]) start++;
+  let i = (start + 1) % n;
+  let seen = 0;
+  while (seen < n) {
+    if (!flags[i]) { i = (i + 1) % n; seen++; continue; }
+    const run = [pts[i]];
+    while (seen < n && flags[i]) {
+      run.push(pts[(i + 1) % n]);
+      i = (i + 1) % n;
+      seen++;
+    }
+    if (run.length >= 2) v.strokePolyline(run, color, lw, { closed: false, join: 'miter' });
+  }
+}
+
+// Draw one model part with its anchor at the current transform origin.
+// opts { fill, line } optionally overrides the part's exported colors.
+function drawCarModelPartShape(v, part, opts, lineScale, markOnly) {
+  const pts = carModelPoly(part);
+  if (pts.length < 3) return;
+  const lw = (part.lineWidth || 1) * (lineScale || 1);
+  const fill = markOnly ? '#000000' : (opts && opts.fill != null ? opts.fill : part.fill);
+  const line = opts && opts.line != null ? opts.line : part.line;
+  if (carModelColorVisible(fill) || markOnly) v.fillPolygon(pts, fill);
+  strokeCarModelPart(v, part, line, lw);
+}
+
+// Draw one part alone, with its anchor at (x, y), rotated by angle radians.
+function drawCarModelPartAt(v, part, x, y, angle, opts, lineScale) {
+  if (!part) return;
+  v.save();
+  v.translate(x, y);
+  v.rotate(angle || 0);
+  drawCarModelPartShape(v, part, opts, lineScale, false);
+  v.restore();
+}
+
+function carModelLevels() {
+  const levels = [];
+  const parts = carModelParts();
+  for (let i = 0; i < parts.length; i++) {
+    const z = parts[i].z || 0;
+    if (levels.indexOf(z) === -1) levels.push(z);
+  }
+  levels.sort((a, b) => a - b);
+  return levels;
+}
+
+// Stripe colors chosen against the dimmed body fill and the bright car outline.
+const CAR_STRIPE_COLORS = {
+  '#ff4444': '#FFFFFF', // red
+  '#6666ff': '#FFE033', // blue
+  '#ffff44': '#FF7A00', // yellow
+  '#33ff22': '#FFFFFF', // green
+  '#ff8c1a': '#FFFFFF', // orange
+  '#bb33ff': '#FFE033', // purple
+  '#00ffff': '#FF7A00', // cyan
+  '#ff44aa': '#FFFFFF', // pink
+  '#ffcc00': '#00E5FF', // gold
+  '#00cc88': '#FFFFFF', // teal
+  '#cc9933': '#FFFFFF', // brown
+  '#cccccc': '#FF7A00'  // grey
+};
+
+function carStripeColor(color) {
+  const key = typeof color === 'string' ? color.toLowerCase() : '';
+  if (Object.prototype.hasOwnProperty.call(CAR_STRIPE_COLORS, key)) return CAR_STRIPE_COLORS[key];
+  const c = VecGL.parseColor(color);
+  const light = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  return light >= 0.5 ? '#FF7A00' : '#FFE033';
 }
 
 class Car {
@@ -97,6 +248,8 @@ class Car {
     
     this.color = color;
     this.bodyColor = adjustRGBA(color, CAR_FILL_BRIGHTNESS);
+    this.stripeColor = carStripeColor(color);
+    this.stripeFillColor = adjustRGBA(this.stripeColor, CAR_FILL_BRIGHTNESS);
     
     this.dead = false;
     this.crashReason = null;
@@ -633,21 +786,6 @@ class Car {
         screenSpace: true
       };
 
-      const rearHeight = this.height + 2;
-      const frontHeight = this.height;
-      const halfWidth = this.width / 2;
-
-      const corners = [
-        { x: this.x - Math.cos(this.bodyAngle) * halfWidth - Math.sin(this.bodyAngle) * (rearHeight / 2),
-          y: this.y - Math.sin(this.bodyAngle) * halfWidth + Math.cos(this.bodyAngle) * (rearHeight / 2) },
-        { x: this.x + Math.cos(this.bodyAngle) * halfWidth - Math.sin(this.bodyAngle) * (frontHeight / 2),
-          y: this.y + Math.sin(this.bodyAngle) * halfWidth + Math.cos(this.bodyAngle) * (frontHeight / 2) },
-        { x: this.x + Math.cos(this.bodyAngle) * halfWidth + Math.sin(this.bodyAngle) * (frontHeight / 2),
-          y: this.y + Math.sin(this.bodyAngle) * halfWidth - Math.cos(this.bodyAngle) * (frontHeight / 2) },
-        { x: this.x - Math.cos(this.bodyAngle) * halfWidth + Math.sin(this.bodyAngle) * (rearHeight / 2),
-          y: this.y - Math.sin(this.bodyAngle) * halfWidth - Math.cos(this.bodyAngle) * (rearHeight / 2) }
-      ];
-
       const tireWidth = 6;
       const tireHeight = 3;
       const tireOffsetX = this.width / 2 - tireWidth / 2 - 1;
@@ -659,17 +797,24 @@ class Car {
       v.rotate(this.bodyAngle);
 
       const tirePositions = [
-        { x: tireOffsetX, y: tireOffsetY, isFront: true },
-        { x: tireOffsetX, y: -tireOffsetY, isFront: true },
-        { x: -tireOffsetX, y: tireOffsetY, isFront: false },
-        { x: -tireOffsetX, y: -tireOffsetY, isFront: false }
+        { front: true, side: 1, isFront: true },
+        { front: true, side: -1, isFront: true },
+        { front: false, side: 1, isFront: false },
+        { front: false, side: -1, isFront: false }
       ];
 
       tirePositions.forEach(tire => {
+        const off = carTireOffset(tire.front, tire.side, tireOffsetX, tireOffsetY, _carTireOff);
         v.save();
-        v.translate(tire.x, tire.y);
+        v.translate(off.x, off.y);
         if (tire.isFront) {
           v.rotate(this.steeringAngle);
+        }
+        const tirePart = carTirePart(tire.front, tire.side);
+        if (tirePart) {
+          drawCarModelPartShape(v, tirePart, null, lineScale, false);
+          v.restore();
+          return;
         }
         v.fillRoundedRect(-tireWidth / 2, -tireHeight / 2, tireWidth, tireHeight, cornerRadius, '#000000', { shadow: carShadow });
         v.strokeRoundedRect(-tireWidth / 2, -tireHeight / 2, tireWidth, tireHeight, cornerRadius, '#999999', lw);
@@ -678,31 +823,15 @@ class Car {
 
       v.restore();
 
-      // Body
-      v.fillConvexPolygon(corners, this.bodyColor, { shadow: carShadow });
-      v.strokePolyline(corners, this.color, lw, { closed: true, join: 'miter' });
-
-      // Roof
-      const squareHeight = this.height - 3;
-      const squareWidth = squareHeight - 2;
-      v.save();
-      v.translate(this.x, this.y);
-      v.rotate(this.bodyAngle);
-      v.fillRect(-squareWidth / 2, -squareHeight / 2, squareWidth, squareHeight, this.bodyColor, { shadow: carShadow });
-      v.strokeRect(-squareWidth / 2, -squareHeight / 2, squareWidth, squareHeight, this.color, lw);
-      v.restore();
-
-      // Fin
-      const finHeight = this.height + 3;
-      const finWidth = finHeight * 0.3;
-      const finOffsetX = -this.width * 0.6 + finWidth / 2;
-      v.save();
-      v.translate(this.x, this.y);
-      v.rotate(this.bodyAngle);
-      v.translate(finOffsetX, 0);
-      v.fillRect(-finWidth / 2, -finHeight / 2, finWidth, finHeight, this.bodyColor, { shadow: carShadow });
-      v.strokeRect(-finWidth / 2, -finHeight / 2, finWidth, finHeight, this.color, lw);
-      v.restore();
+      // Model parts, low to high. Tires stay code-built.
+      const parts = carModelParts();
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        this._ctBeginLocal(v);
+        v.translate(part.x || 0, part.y || 0);
+        drawCarModelPartShape(v, part, this._ctColors(part), lineScale, false);
+        v.restore();
+      }
     }
   }
 
@@ -710,40 +839,12 @@ class Car {
   // Cutout geometry in the car's local frame (x forward)
   _ctDims() {
     const d = this._ctD || (this._ctD = {});
-    d.rearHeight = this.height + 2;
-    d.frontHeight = this.height;
-    d.halfWidth = this.width / 2;
     d.tireWidth = 6;
     d.tireHeight = 3;
     d.tireOffsetX = this.width / 2 - d.tireWidth / 2 - 1;
     d.tireOffsetY = this.height / 2 + d.tireHeight / 2;
     d.cornerRadius = 1;
-    d.squareHeight = this.height - 3;
-    d.squareWidth = d.squareHeight - 2;
-    d.finHeight = this.height + 3;
-    d.finWidth = d.finHeight * 0.3;
-    d.finOffsetX = -this.width * 0.6 + d.finWidth / 2;
     return d;
-  }
-
-  _ctBodyPoly() {
-    const d = this._ctDims();
-    const c = _ctBody;
-    c[0].x = -d.halfWidth; c[0].y = d.rearHeight / 2;
-    c[1].x = d.halfWidth;  c[1].y = d.frontHeight / 2;
-    c[2].x = d.halfWidth;  c[2].y = -d.frontHeight / 2;
-    c[3].x = -d.halfWidth; c[3].y = -d.rearHeight / 2;
-    return c;
-  }
-
-  _ctRoofPoly() {
-    const d = this._ctDims();
-    return _ctRect(_ctRoof, -d.squareWidth / 2, -d.squareHeight / 2, d.squareWidth, d.squareHeight);
-  }
-
-  _ctFinPoly() {
-    const d = this._ctDims();
-    return _ctRect(_ctFin, d.finOffsetX - d.finWidth / 2, -d.finHeight / 2, d.finWidth, d.finHeight);
   }
 
   _ctTirePoly() {
@@ -752,6 +853,19 @@ class Car {
       _ctRoundedRect(_ctTire, -d.tireWidth / 2, -d.tireHeight / 2, d.tireWidth, d.tireHeight, d.cornerRadius);
     }
     return _ctTire;
+  }
+
+  _ctColors(part) {
+    if (part && typeof part.name === 'string' && part.name.indexOf('stripe') === 0) {
+      const stripe = this._ctStripeOpts || (this._ctStripeOpts = { fill: null, line: null });
+      stripe.fill = this.stripeFillColor;
+      stripe.line = this.stripeColor;
+      return stripe;
+    }
+    const opts = this._ctColorOpts || (this._ctColorOpts = { fill: null, line: null });
+    opts.fill = this.bodyColor;
+    opts.line = this.color;
+    return opts;
   }
 
   _ctBeginLocal(v) {
@@ -765,11 +879,12 @@ class Car {
     v.save();
     v.translate(this.x, this.y);
     v.rotate(this.bodyAngle);
-    v.translate(front ? d.tireOffsetX : -d.tireOffsetX, side * d.tireOffsetY);
+    const off = carTireOffset(front, side, d.tireOffsetX, d.tireOffsetY, _carTireOff);
+    v.translate(off.x, off.y);
     if (front) v.rotate(this.steeringAngle);
   }
 
-  // part: 'tires' | 'body' | 'roof' | 'fin'
+  // part: 'tires', or a model part object, or a model part name.
   drawCutoutPart(v, part, lineScale = 1) {
     if (this.dead) return;
     const lw = 1 * lineScale;
@@ -779,33 +894,27 @@ class Car {
       for (let f = 0; f < 2; f++) {
         for (let sd = -1; sd <= 1; sd += 2) {
           this._ctBeginTire(v, f === 0, sd);
-          v.fillConvexPolygon(tire, '#000000');
-          v.strokeRoundedRect(-d.tireWidth / 2, -d.tireHeight / 2, d.tireWidth, d.tireHeight, d.cornerRadius, '#999999', lw);
+          const tirePart = carTirePart(f === 0, sd);
+          if (tirePart) drawCarModelPartShape(v, tirePart, null, lineScale, false);
+          else {
+            v.fillConvexPolygon(tire, '#000000');
+            v.strokeRoundedRect(-d.tireWidth / 2, -d.tireHeight / 2, d.tireWidth, d.tireHeight, d.cornerRadius, '#999999', lw);
+          }
           v.restore();
         }
       }
-    } else if (part === 'body') {
-      const body = this._ctBodyPoly();
-      this._ctBeginLocal(v);
-      v.fillConvexPolygon(body, this.bodyColor);
-      v.strokePolyline(body, this.color, lw, { closed: true, join: 'miter' });
-      v.restore();
-    } else if (part === 'roof') {
-      const d2 = d;
-      this._ctBeginLocal(v);
-      v.fillRect(-d2.squareWidth / 2, -d2.squareHeight / 2, d2.squareWidth, d2.squareHeight, this.bodyColor);
-      v.strokeRect(-d2.squareWidth / 2, -d2.squareHeight / 2, d2.squareWidth, d2.squareHeight, this.color, lw);
-      v.restore();
-    } else if (part === 'fin') {
-      this._ctBeginLocal(v);
-      v.translate(d.finOffsetX, 0);
-      v.fillRect(-d.finWidth / 2, -d.finHeight / 2, d.finWidth, d.finHeight, this.bodyColor);
-      v.strokeRect(-d.finWidth / 2, -d.finHeight / 2, d.finWidth, d.finHeight, this.color, lw);
-      v.restore();
+      return;
     }
+    const modelPart = typeof part === 'string' ? carModelParts().find(p => p.name === part) : part;
+    if (!modelPart) return;
+    this._ctBeginLocal(v);
+    v.translate(modelPart.x || 0, modelPart.y || 0);
+    drawCarModelPartShape(v, modelPart, this._ctColors(modelPart), lineScale, false);
+    v.restore();
   }
 
   // Writes this car's receiver shape; the caller sets the stencil mode once for the level.
+  // part: 'tires', or a height number for every model part at that height.
   markCutoutReceiver(v, part, lineScale = 1) {
     if (this.dead) return;
     const lw = 1 * lineScale;
@@ -815,16 +924,23 @@ class Car {
       for (let f = 0; f < 2; f++) {
         for (let sd = -1; sd <= 1; sd += 2) {
           this._ctBeginTire(v, f === 0, sd);
-          v.fillConvexPolygon(tire, '#000000');
-          v.strokeRoundedRect(-d.tireWidth / 2, -d.tireHeight / 2, d.tireWidth, d.tireHeight, d.cornerRadius, '#999999', lw);
+          const tirePart = carTirePart(f === 0, sd);
+          if (tirePart) drawCarModelPartShape(v, tirePart, null, lineScale, true);
+          else {
+            v.fillConvexPolygon(tire, '#000000');
+            v.strokeRoundedRect(-d.tireWidth / 2, -d.tireHeight / 2, d.tireWidth, d.tireHeight, d.cornerRadius, '#999999', lw);
+          }
           v.restore();
         }
       }
-    } else if (part === 'body') {
-      const body = this._ctBodyPoly();
+      return;
+    }
+    const parts = carModelParts();
+    for (let i = 0; i < parts.length; i++) {
+      if ((parts[i].z || 0) !== part) continue;
       this._ctBeginLocal(v);
-      v.fillConvexPolygon(body, '#000000');
-      v.strokePolyline(body, this.color, lw, { closed: true, join: 'miter' });
+      v.translate(parts[i].x || 0, parts[i].y || 0);
+      drawCarModelPartShape(v, parts[i], this._ctColors(parts[i]), lineScale, true);
       v.restore();
     }
   }
@@ -841,17 +957,18 @@ class Car {
   }
 
   // Draws this car's shadows onto one receiver.
-  // receiver: 'ground' | 'tires' | 'body'
+  // receiver: 'ground' | 'tires' | a model part height.
   // pass: 'core' | 'rim'. The caller sets the stencil mode once for the level.
   drawCutoutShadows(v, receiver, pass) {
     if (this.dead || !SHADOWS_ENABLED) return;
     const shape = pass === 'core' ? 'core' : 'rim';
-    const recvH = receiver === 'ground' ? 0 : (receiver === 'tires' ? CAR_TIRE_HEIGHT : CAR_BODY_HEIGHT);
+    const tireH = carTireHeight();
+    const recvH = receiver === 'ground' ? 0 : (receiver === 'tires' ? tireH : receiver);
     const off = this._ctOff || (this._ctOff = { x: 0, y: 0 });
 
     // Tires -> ground
     if (receiver === 'ground') {
-      const drop = CAR_TIRE_HEIGHT;
+      const drop = tireH;
       const rim = Math.min(SHADOW_BLUR_MAX, drop * SHADOW_BLUR_PER_HEIGHT);
       _ctShadowColors('#000000');
       const tire = this._ctTirePoly();
@@ -859,32 +976,28 @@ class Car {
         for (let sd = -1; sd <= 1; sd += 2) {
           this._ctBeginTire(v, f === 0, sd);
           this._ctShadowOffset(drop, this.bodyAngle + (f === 0 ? this.steeringAngle : 0), off);
-          v.fillShadowPolygon(tire, off.x, off.y, rim, _ctShadowCol, _ctRimCol, shape);
+          const tirePart = carTirePart(f === 0, sd);
+          v.fillShadowPolygon(tirePart ? carModelPoly(tirePart) : tire, off.x, off.y, rim, _ctShadowCol, _ctRimCol, shape);
           v.restore();
         }
       }
     }
 
-    // Body -> tires, ground
-    if (CAR_BODY_HEIGHT > recvH) {
-      this._ctCasterShadow(v, this._ctBodyPoly(), CAR_BODY_HEIGHT - recvH, off, shape);
-    }
-    // Roof -> body, tires, ground
-    if (CAR_ROOF_HEIGHT > recvH) {
-      this._ctCasterShadow(v, this._ctRoofPoly(), CAR_ROOF_HEIGHT - recvH, off, shape);
-    }
-    // Fin -> body, tires, ground
-    if (CAR_FIN_HEIGHT > recvH) {
-      this._ctCasterShadow(v, this._ctFinPoly(), CAR_FIN_HEIGHT - recvH, off, shape);
+    const parts = carModelParts();
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      const z = part.z || 0;
+      if (z > recvH) this._ctCasterShadow(v, part, z - recvH, off, shape);
     }
   }
 
-  _ctCasterShadow(v, poly, drop, off, shape) {
+  _ctCasterShadow(v, part, drop, off, shape) {
     const rim = Math.min(SHADOW_BLUR_MAX, drop * SHADOW_BLUR_PER_HEIGHT);
     _ctShadowColors(this.bodyColor);
     this._ctBeginLocal(v);
+    v.translate(part.x || 0, part.y || 0);
     this._ctShadowOffset(drop, this.bodyAngle, off);
-    v.fillShadowPolygon(poly, off.x, off.y, rim, _ctShadowCol, _ctRimCol, shape);
+    v.fillShadowPolygon(carModelPoly(part), off.x, off.y, rim, _ctShadowCol, _ctRimCol, shape);
     v.restore();
   }
 

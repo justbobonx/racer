@@ -447,6 +447,24 @@
       return this;
     }
 
+    bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x, y, segments) {
+      if (this.points.length === 0) {
+        this.points.push({ x: cp1x, y: cp1y });
+      }
+      const p0 = this.points[this.points.length - 1];
+      const segs = segments || 10;
+      for (let i = 1; i <= segs; i++) {
+        const t = i / segs;
+        const mt = 1 - t;
+        const mt2 = mt * mt;
+        const t2 = t * t;
+        const px = mt2 * mt * p0.x + 3 * mt2 * t * cp1x + 3 * mt * t2 * cp2x + t2 * t * x;
+        const py = mt2 * mt * p0.y + 3 * mt2 * t * cp1y + 3 * mt * t2 * cp2y + t2 * t * y;
+        this.points.push({ x: px, y: py });
+      }
+      return this;
+    }
+
     arc(cx, cy, r, startAngle, endAngle, ccw, segments) {
       let sweep = endAngle - startAngle;
       if (ccw) {

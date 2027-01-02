@@ -12,8 +12,12 @@ const CAMERA_PRESETS = [
   { name: 'Top-Down', pitchDeg: 0,  carOffset: 0.0 },
   { name: 'Slight',   pitchDeg: 25, carOffset: CAMERA_TILT_CAR_Y_OFFSET * 0.75 },
   { name: 'Medium',   pitchDeg: 40, carOffset: CAMERA_TILT_CAR_Y_OFFSET },
-  { name: 'Strong',   pitchDeg: 55, carOffset: CAMERA_TILT_CAR_Y_OFFSET * 1.15 }
+  { name: 'Strong',   pitchDeg: 55, carOffset: CAMERA_TILT_CAR_Y_OFFSET * 1.15 },
+  // Appended to preserve previously saved preset indexes.
+  { name: 'Speed',    pitchDeg: 60, carOffset: CAMERA_TILT_CAR_Y_OFFSET * 1.15, speedBased: true }
 ];
+const CAMERA_DEFAULT_PRESET = 4;
+const CAMERA_SPEED_TILT_TIME = 0.45; // seconds; exponential smoothing time constant
 
 class Camera {
   constructor( defaultx, defaulty ) {
@@ -26,9 +30,10 @@ class Camera {
     this.offsetX = 0;
     this.offsetY = 0;
     this.cameraLock = getLocalStorage('racierCameraLock', true, v => v === 'true');
-    this.presetIndex = getLocalStorage('racierCameraPreset', 2, v => {
+    this.speedPitchDeg = 0;
+    this.presetIndex = getLocalStorage('racierCameraPreset', CAMERA_DEFAULT_PRESET, v => {
       const n = parseInt(v, 10);
-      return (isFinite(n) && n >= 0 && n < CAMERA_PRESETS.length) ? n : 2;
+      return (isFinite(n) && n >= 0 && n < CAMERA_PRESETS.length) ? n : CAMERA_DEFAULT_PRESET;
     });
     this._vpMat = new Float32Array(16);
     
@@ -51,9 +56,27 @@ class Camera {
     return this.setPreset(this.presetIndex + 1);
   }
 
+  getPitchDeg() {
+    const preset = this.getPreset();
+    return preset.speedBased ? this.speedPitchDeg : preset.pitchDeg;
+  }
+
+  updateSpeedTilt(deltaTimeSeconds) {
+    if (!(deltaTimeSeconds > 0)) return;
+    const c = this.followCar;
+    let target = 0;
+    if (c && c.maxSpeed > 0 && isFinite(c.currentSpeed)) {
+      const ratio = Math.max(0, Math.min(1, c.currentSpeed / c.maxSpeed));
+      target = CAMERA_PRESETS[CAMERA_DEFAULT_PRESET].pitchDeg * ratio;
+    }
+    const k = 1 - Math.exp(-deltaTimeSeconds / CAMERA_SPEED_TILT_TIME);
+    this.speedPitchDeg += (target - this.speedPitchDeg) * k;
+    if (Math.abs(target - this.speedPitchDeg) < 0.001) this.speedPitchDeg = target;
+  }
+
   buildViewProjection(width, height, effectiveZoom, forceTopDown) {
     const preset = this.getPreset();
-    const pitchDeg = forceTopDown ? 0 : preset.pitchDeg;
+    const pitchDeg = forceTopDown ? 0 : this.getPitchDeg();
     const pitchRad = pitchDeg * PI / 180;
     const cP = Math.cos(pitchRad);
     const sP = Math.sin(pitchRad);
@@ -64,7 +87,8 @@ class Camera {
     const zoom = Math.max(0.01, effectiveZoom || 1);
     const D = (height * 0.5 * f) / zoom;
 
-    const carOffset = (forceTopDown || this.zoomLevel === 0 || pitchDeg === 0) ? 0 : preset.carOffset;
+    let carOffset = (forceTopDown || this.zoomLevel === 0 || pitchDeg === 0) ? 0 : preset.carOffset;
+    if (preset.speedBased && carOffset > 0) carOffset *= pitchDeg / preset.pitchDeg;
     const shiftY = (carOffset > 0) ? (carOffset * D) / (f * cP + carOffset * sP) : 0;
 
     const near = Math.max(1, D * 0.05);
@@ -156,6 +180,7 @@ class Camera {
       effz = this.zoomLevel;
     }else
     if( z=='title' ){
+      this.speedPitchDeg = 0;
       effz = this.titleZoom;
       this.x=shapeCenterX;
       this.y=shapeCenterY;
@@ -234,5 +259,6 @@ class Camera {
       this.offsetX = 0;
       this.offsetY = 0;
     }
+    this.updateSpeedTilt(deltaTimeSeconds);
   }
 }

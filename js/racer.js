@@ -1472,7 +1472,7 @@ function drawCutoutCars(v) {
 
   // --- Cutouts, low to high ---
   // tires
-  v.setHeight(CAR_TIRE_HEIGHT);
+  v.setHeight(carTireHeight());
   for (let i = 0; i < list.length; i++) list[i].drawCutoutPart(v, 'tires');
   if (shadows && stencil) {
     v.setStencilMode('receiver', 1);
@@ -1487,27 +1487,29 @@ function drawCutoutCars(v) {
   // bushes
   drawWorldMeshes(v, 'low', BUSH_HEIGHT);
 
-  // walls, then car bodies (wall height sits between tires and bodies)
+  // walls, then model parts (wall height sits between tires and bodies)
   drawWorldMeshes(v, 'wall', WALL_HEIGHT);
-  v.setHeight(CAR_BODY_HEIGHT);
-  for (let i = 0; i < list.length; i++) list[i].drawCutoutPart(v, 'body');
-  if (shadows && stencil) {
-    v.setStencilMode('receiver', 2);
-    for (let i = 0; i < list.length; i++) list[i].markCutoutReceiver(v, 'body');
-    v.setStencilMode('shadow', 2);
-    for (let i = 0; i < list.length; i++) list[i].drawCutoutShadows(v, 'body', 'core');
-    v.flush();
-    for (let i = 0; i < list.length; i++) list[i].drawCutoutShadows(v, 'body', 'rim');
-    v.setStencilMode('off');
-  }
-
-  // Upper parts, lowest first
-  for (let upper = 0; upper < 2; upper++) {
-    const finFirst = CAR_FIN_HEIGHT < CAR_ROOF_HEIGHT;
-    const isFin = (upper === 0) ? finFirst : !finFirst;
-    v.setHeight(isFin ? CAR_FIN_HEIGHT : CAR_ROOF_HEIGHT);
-    const part = isFin ? 'fin' : 'roof';
-    for (let i = 0; i < list.length; i++) list[i].drawCutoutPart(v, part);
+  const levels = carModelLevels();
+  const parts = carModelParts();
+  for (let li = 0; li < levels.length; li++) {
+    const z = levels[li];
+    v.setHeight(z);
+    for (let p = 0; p < parts.length; p++) {
+      if ((parts[p].z || 0) !== z) continue;
+      for (let i = 0; i < list.length; i++) list[i].drawCutoutPart(v, parts[p]);
+    }
+    let higher = false;
+    for (let p = 0; p < parts.length; p++) if ((parts[p].z || 0) > z) higher = true;
+    if (shadows && stencil && higher) {
+      const ref = 2 + li;
+      v.setStencilMode('receiver', ref);
+      for (let i = 0; i < list.length; i++) list[i].markCutoutReceiver(v, z);
+      v.setStencilMode('shadow', ref);
+      for (let i = 0; i < list.length; i++) list[i].drawCutoutShadows(v, z, 'core');
+      v.flush();
+      for (let i = 0; i < list.length; i++) list[i].drawCutoutShadows(v, z, 'rim');
+      v.setStencilMode('off');
+    }
   }
 
   // trees above cars
@@ -1595,7 +1597,7 @@ function render() {
     vgl.drawText(`Zm: ${zoomFactor.toFixed(2)}[${camera.zoomLevel}] ${((((camera.rot % PI2) + PI2) % PI2) / PI * 180).toFixed(0)} Trk: ${trackLengthMiles}mi`, 18, 44, {
       size: 10, color: '#ffffff', align: 'left', lineWidth: 1.3
     });
-    vgl.drawText(`Cam: ${camPreset.name} ${camPreset.pitchDeg}d [T] Shd[H] ${SHADOWS_ENABLED ? 'on' : 'off'}`, 18, 62, {
+    vgl.drawText(`Cam: ${camPreset.name} ${camPreset.speedBased ? Math.round(camera.getPitchDeg()) : camPreset.pitchDeg}d [T] Shd[H] ${SHADOWS_ENABLED ? 'on' : 'off'}`, 18, 62, {
       size: 10, color: '#88eeff', align: 'left', lineWidth: 1.3
     });
     vgl.drawText(`${shaderStatusText()}  [G] [ ]`, 18, 80, {
