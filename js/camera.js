@@ -12,6 +12,9 @@ const CAMERA_SKY_COLOR = '#115500';    // clear color when haze is off (matches 
 const CAMERA_LOOKAHEAD_LOW = 150;         // world units of road sampled ahead when stopped or slow
 const CAMERA_LOOKAHEAD_TOP = 500;         // world units of road sampled ahead at top speed
 const CAMERA_ROAD_SAMPLE_STEP = 16;       // world units between centerline direction samples
+const CAMERA_ROAD_SEARCH_BACK = 3;    // segments behind the last one to check
+const CAMERA_ROAD_SEARCH_AHEAD = 6;   // segments ahead of the last one to check
+const CAMERA_ROAD_LOST_DIST = 400;     // farther than this from the nearby segments means search everything
 const CAMERA_ROAD_FAR_WEIGHT = 0.5;       // weight of the farthest road sample (nearest is 1); higher evens out esses
 const CAMERA_VELOCITY_SHARE = 0.2;        // fraction of velocity direction blended into road direction
 const CAMERA_VELOCITY_MAX_DEG = 5;        // maximum blended velocity correction, degrees either way
@@ -184,14 +187,61 @@ class Camera {
     return c.angle;
   }
 
+  // The camera keeps its own place on the road: the nearest center segment by plain
+  // distance, searched only near the last one so it can't jump across the track
+  // or depend on which way the car points (a wall bounce can turn it sideways).
+  trackRoadSegment(c, pts) {
+    const n = pts.length - 1;
+    const distTo = (i) => {
+      const a = pts[i], b = pts[i + 1];
+      const sx = b.x - a.x, sy = b.y - a.y;
+      const len2 = sx * sx + sy * sy;
+      let t = len2 > 0 ? ((c.x - a.x) * sx + (c.y - a.y) * sy) / len2 : 0;
+      t = t < 0 ? 0 : (t > 1 ? 1 : t);
+      const dx = a.x + sx * t - c.x, dy = a.y + sy * t - c.y;
+      return dx * dx + dy * dy;
+    };
+    let best = -1, bestD = Infinity;
+    const known = this.roadSegCar === c && this.roadSegPts === pts &&
+      typeof this.roadSeg === 'number' && this.roadSeg >= 0 && this.roadSeg < n;
+    if (known) {
+      for (let k = -CAMERA_ROAD_SEARCH_BACK; k <= CAMERA_ROAD_SEARCH_AHEAD; k++) {
+        const i = (((this.roadSeg + k) % n) + n) % n;
+        const d = distTo(i);
+        if (d < bestD) { bestD = d; best = i; }
+      }
+      // Lost it (car moved far, like a respawn): fall back to a full search.
+      if (bestD > CAMERA_ROAD_LOST_DIST * CAMERA_ROAD_LOST_DIST) {
+        for (let i = 0; i < n; i++) {
+          const d = distTo(i);
+          if (d < bestD) { bestD = d; best = i; }
+        }
+      }
+    } else {
+      // New car or new track: start from the car's own segment if it has one, else search all.
+      const start = typeof c.segmentNum === 'number' && isFinite(c.segmentNum) && c.segmentNum >= 0 ?
+        Math.floor(c.segmentNum) % n : -1;
+      if (start >= 0) best = start;
+      else {
+        for (let i = 0; i < n; i++) {
+          const d = distTo(i);
+          if (d < bestD) { bestD = d; best = i; }
+        }
+      }
+    }
+    this.roadSeg = best;
+    this.roadSegCar = c;
+    this.roadSegPts = pts;
+    return best;
+  }
+
   // Weighted direction of the centerline ahead, walking forward and wrapping at the lap seam.
   roadAngle(c) {
     const pts = typeof centerPoints !== 'undefined' ? centerPoints : null;
     if (!pts || pts.length < 3) return this.movementAngle(c);
     const n = pts.length - 1;
-    let seg = c.segmentNum;
-    if (typeof seg !== 'number' || !isFinite(seg) || seg < 0) return this.movementAngle(c);
-    seg = Math.floor(seg) % n;
+    let seg = this.trackRoadSegment(c, pts);
+    if (seg < 0) return this.movementAngle(c);
 
     const ratio = c.maxSpeed > 0 ? clamp(c.currentSpeed / c.maxSpeed, 0, 1) : 0;
     const look = CAMERA_LOOKAHEAD_LOW + (CAMERA_LOOKAHEAD_TOP - CAMERA_LOOKAHEAD_LOW) * (isFinite(ratio) ? ratio : 0);
