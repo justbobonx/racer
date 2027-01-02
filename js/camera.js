@@ -8,13 +8,29 @@ const CAMERA_HAZE_END_MULT = 6.0;      // haze reaches max at cameraDist * mult
 const CAMERA_HAZE_COLOR = '#4a6b58';
 const CAMERA_SKY_COLOR = '#115500';    // clear color when haze is off (matches grass)
 
+// Camera follow tuning
+const CAMERA_LOOKAHEAD_LOW = 150;         // world units of road sampled ahead when stopped or slow
+const CAMERA_LOOKAHEAD_TOP = 500;         // world units of road sampled ahead at top speed
+const CAMERA_ROAD_SAMPLE_STEP = 16;       // world units between centerline direction samples
+const CAMERA_ROAD_FAR_WEIGHT = 0.5;       // weight of the farthest road sample (nearest is 1); higher evens out esses
+const CAMERA_VELOCITY_SHARE = 0.2;        // fraction of velocity direction blended into road direction
+const CAMERA_VELOCITY_MAX_DEG = 5;        // maximum blended velocity correction, degrees either way
+const CAMERA_STOPPED_SPEED = 8;           // below this speed use car.angle instead of velocity angle
+const CAMERA_FOLLOW_TIGHTNESS = 8;        // position follow rate per second; higher is tighter
+const CAMERA_TARGET_TIME = 0.8;           // seconds; smoothing on the target angle itself (calms curve snakes)
+const CAMERA_TURN_TIME = 0.6;             // seconds; exponential time constant for camera rotation
+const CAMERA_LEAD_TIME = 0.6;             // seconds; exponential time constant for lead offset
+const CAMERA_LEAD_PIXELS = 200;           // screen pixels the camera leads at top speed
+const CAMERA_FRAME_MARGIN = 0.15;         // keep car at least this fraction of width/height from each edge
+
+const CAMERA_FOCAL = 1 / Math.tan(CAMERA_FOV_DEG * Math.PI / 360); // projection focal factor used for frame limits
 const CAMERA_PRESETS = [
   { name: 'Top-Down', pitchDeg: 0,  carOffset: 0.0 },
   { name: 'Slight',   pitchDeg: 25, carOffset: CAMERA_TILT_CAR_Y_OFFSET * 0.75 },
   { name: 'Medium',   pitchDeg: 40, carOffset: CAMERA_TILT_CAR_Y_OFFSET },
   { name: 'Strong',   pitchDeg: 55, carOffset: CAMERA_TILT_CAR_Y_OFFSET * 1.15 },
   // Appended to preserve previously saved preset indexes.
-  { name: 'Speed',    pitchDeg: 60, carOffset: CAMERA_TILT_CAR_Y_OFFSET * 1.15, speedBased: true }
+  { name: 'Speed',    pitchDeg: 70, carOffset: CAMERA_TILT_CAR_Y_OFFSET * 1.15, speedBased: true }
 ];
 const CAMERA_DEFAULT_PRESET = 4;
 const CAMERA_SPEED_TILT_TIME = 0.45; // seconds; exponential smoothing time constant
@@ -153,15 +169,76 @@ class Camera {
     this.followCar = car;
     this.x = car.x;
     this.y = car.y;
+    this.offsetX = 0;
+    this.offsetY = 0;
     this.rot = 0;
     this.setCameraLock(this.cameraLock);
   }
-  
-  setRotFromCar( car ){
-    this.rot = car.angle-PI/2;
-    this.targetRot = this.rot;
+
+  movementAngle(c) {
+    if (Math.abs(c.currentSpeed) >= CAMERA_STOPPED_SPEED &&
+        typeof c.velocityAngle === 'number' && isFinite(c.velocityAngle)) {
+      return c.velocityAngle;
+    }
+    return c.angle;
   }
-  
+
+  // Weighted direction of the centerline ahead, walking forward and wrapping at the lap seam.
+  roadAngle(c) {
+    const pts = typeof centerPoints !== 'undefined' ? centerPoints : null;
+    if (!pts || pts.length < 3) return this.movementAngle(c);
+    const n = pts.length - 1;
+    let seg = c.segmentNum;
+    if (typeof seg !== 'number' || !isFinite(seg) || seg < 0) return this.movementAngle(c);
+    seg = Math.floor(seg) % n;
+
+    const ratio = c.maxSpeed > 0 ? clamp(c.currentSpeed / c.maxSpeed, 0, 1) : 0;
+    const look = CAMERA_LOOKAHEAD_LOW + (CAMERA_LOOKAHEAD_TOP - CAMERA_LOOKAHEAD_LOW) * (isFinite(ratio) ? ratio : 0);
+    let a = pts[seg], b = pts[seg + 1];
+    if (!a || !b) return this.movementAngle(c);
+    let sx = b.x - a.x, sy = b.y - a.y;
+    let len = Math.sqrt(sx * sx + sy * sy);
+    let tx = len > 1e-9 ? sx / len : 0;
+    let ty = len > 1e-9 ? sy / len : 0;
+    let along = clamp((c.x - a.x) * tx + (c.y - a.y) * ty, 0, len);
+    let sumX = 0, sumY = 0;
+
+    for (let d = 0; d <= look; d += CAMERA_ROAD_SAMPLE_STEP) {
+      if (d > 0) along += CAMERA_ROAD_SAMPLE_STEP;
+      let skipped = 0;
+      while ((len <= 1e-9 || along >= len) && skipped <= n) {
+        if (len > 1e-9) along -= len;
+        seg = seg + 1 === n ? 0 : seg + 1;
+        a = pts[seg]; b = pts[seg + 1];
+        if (!a || !b) return this.movementAngle(c);
+        sx = b.x - a.x; sy = b.y - a.y;
+        len = Math.sqrt(sx * sx + sy * sy);
+        tx = len > 1e-9 ? sx / len : 0;
+        ty = len > 1e-9 ? sy / len : 0;
+        skipped++;
+      }
+      if (skipped > n) break;
+      const weight = 1 - (1 - CAMERA_ROAD_FAR_WEIGHT) * d / (look + CAMERA_ROAD_SAMPLE_STEP);
+      sumX += tx * weight;
+      sumY += ty * weight;
+    }
+    if (sumX * sumX + sumY * sumY < 1e-8) return this.movementAngle(c);
+    return Math.atan2(sumY, sumX);
+  }
+
+  followDirection(c) {
+    const road = this.roadAngle(c);
+    const max = CAMERA_VELOCITY_MAX_DEG * PI / 180;
+    const blend = clamp(CAMERA_VELOCITY_SHARE * angleDiff(this.movementAngle(c), road), -max, max);
+    return road + blend;
+  }
+
+  setRotFromCar( car ){
+    this.rot = this.followDirection(car)-PI/2;
+    this.targetRot = this.rot;
+    this.smoothTarget = this.rot;
+  }
+
   setCameraLock(on){
     this.cameraLock=on;
     localStorage.setItem('racierCameraLock', this.cameraLock.toString());
@@ -210,45 +287,88 @@ class Camera {
     this.setCameraLock(this.cameraLock);
   }
 
+  // Move the camera as little as needed to keep the car inside the screen margins.
+  keepCarInFrame(c) {
+    const width = Math.max(1, vgl.width || 1);
+    const height = Math.max(1, vgl.height || 1);
+    const zoom = Math.max(0.01, (zoomFactor + (typeof zoomEffect !== 'undefined' ? zoomEffect : 0)) || 1);
+    const preset = this.getPreset();
+    const pitchDeg = (typeof gameState !== 'undefined' && gameState === 'stopped') ? 0 : this.getPitchDeg();
+    const pitch = pitchDeg * PI / 180;
+    const cP = Math.cos(pitch), sP = Math.sin(pitch);
+    const D = (height * 0.5 * CAMERA_FOCAL) / zoom;
+    let carOffset = (this.zoomLevel === 0 || pitchDeg === 0) ? 0 : preset.carOffset;
+    if (preset.speedBased && carOffset > 0) carOffset *= pitchDeg / preset.pitchDeg;
+    const shiftY = carOffset > 0 ? (carOffset * D) / (CAMERA_FOCAL * cP + carOffset * sP) : 0;
+
+    const cT = Math.cos(-this.rot || 0), sT = Math.sin(-this.rot || 0);
+    const dx = c.x - (this.x + this.offsetX);
+    const dy = c.y - (this.y + this.offsetY);
+    let u = cT * dx - sT * dy;
+    let v = sT * dx + cT * dy;
+
+    const limit = 1 - 2 * CAMERA_FRAME_MARGIN;
+    // At steep pitch the upper frame edge reaches the horizon, so there is no far-side limit.
+    const farDen = CAMERA_FOCAL * cP - limit * sP;
+    const maxV = farDen > 1e-3 ? ( limit * (D + shiftY * sP) + CAMERA_FOCAL * shiftY * cP) / farDen : Infinity;
+    const minV = (-limit * (D + shiftY * sP) + CAMERA_FOCAL * shiftY * cP) / (CAMERA_FOCAL * cP + limit * sP);
+    const cv = clamp(v, minV, maxV);
+    const depth = D + (cv + shiftY) * sP;
+    const maxU = limit * depth * width / (CAMERA_FOCAL * height);
+    const cu = clamp(u, -maxU, maxU);
+    const moveU = u - cu, moveV = v - cv;
+    if (moveU !== 0 || moveV !== 0) {
+      this.x += cT * moveU + sT * moveV;
+      this.y += -sT * moveU + cT * moveV;
+    }
+  }
+
   update(deltaTimeSeconds) {
     if (this.zoomLevel > 0 && cars.length > 0 && zoomCari < cars.length) {
-      	
-      let fCar = allCars[playerCarIndex].isPlayerControlled ? 
+      const fCar = allCars[playerCarIndex].isPlayerControlled ?
         allCars[playerCarIndex] : cars[zoomCari];
-        
-      if( fCar!==this.followCar ){
-        this.followCar=fCar;
-        this.x = this.followCar.x;
-        this.y = this.followCar.y;
+
+      if (fCar !== this.followCar) {
+        this.followCar = fCar;
+        this.x = fCar.x;
+        this.y = fCar.y;
         this.offsetX = 0;
         this.offsetY = 0;
-        if (this.cameraLock) this.setRotFromCar(this.followCar);
+        if (this.cameraLock) this.setRotFromCar(fCar);
       }
-      
-      // move to car
-      const dx = this.followCar.x - this.x;
-      const dy = this.followCar.y - this.y; 
-      const moveDistance = Math.min(this.followCar.currentSpeed * deltaTimeSeconds, Math.hypot(dx, dy));
-      const angleToTarget = Math.atan2(dy, dx);
-      this.x += Math.cos(angleToTarget) * moveDistance;
-      this.y += Math.sin(angleToTarget) * moveDistance;      
 
-      // update offset
-      const offsetDistance = -200/zoomFactor * this.followCar.currentSpeed / this.followCar.maxSpeed;
-      const targetOffsetX = - Math.cos(this.followCar.angle) * offsetDistance;
-      const targetOffsetY = - Math.sin(this.followCar.angle) * offsetDistance;
+      const dt = deltaTimeSeconds > 0 ? deltaTimeSeconds : 0;
+      this.updateSpeedTilt(dt);
+      if (dt > 0) {
+        // Lead along the camera's smoothed heading when locked, so steering wiggles don't shake it.
+        const direction = this.cameraLock ? this.rot + PI / 2 : this.movementAngle(fCar);
 
-      // Smoothly interpolate offset
-      const offsetStep = 2*zoomFactor * deltaTimeSeconds;
-      this.offsetX += (targetOffsetX - this.offsetX) * offsetStep;
-      this.offsetY += (targetOffsetY - this.offsetY) * offsetStep;
+        // Exponential follow always closes the remaining distance.
+        const followK = 1 - Math.exp(-CAMERA_FOLLOW_TIGHTNESS * dt);
+        this.x += (fCar.x - this.x) * followK;
+        this.y += (fCar.y - this.y) * followK;
 
-      // Update rotation if locked to car (unwrapped targetRot prevents 180-degree lag flips)
-      if (this.cameraLock) {
-        if (this.targetRot === undefined) this.targetRot = this.rot;
-        this.targetRot += angleDiff(this.followCar.angle-PI/2, this.targetRot);
-        this.rot += (this.targetRot - this.rot) * 0.03;
+        const lead = fCar.maxSpeed > 0 ?
+          CAMERA_LEAD_PIXELS / zoomFactor * Math.max(0, fCar.currentSpeed) / fCar.maxSpeed : 0;
+        const targetOffsetX = Math.cos(direction) * lead;
+        const targetOffsetY = Math.sin(direction) * lead;
+        const leadK = 1 - Math.exp(-dt / CAMERA_LEAD_TIME);
+        this.offsetX += (targetOffsetX - this.offsetX) * leadK;
+        this.offsetY += (targetOffsetY - this.offsetY) * leadK;
+
+        if (this.cameraLock) {
+          if (this.smoothTarget === undefined) this.smoothTarget = this.rot;
+          const rawTarget = this.followDirection(fCar) - PI / 2;
+          this.smoothTarget += angleDiff(rawTarget, this.smoothTarget) * (1 - Math.exp(-dt / CAMERA_TARGET_TIME));
+          this.targetRot = this.smoothTarget;
+          this.rot += (this.targetRot - this.rot) * (1 - Math.exp(-dt / CAMERA_TURN_TIME));
+        }
       }
+      if (!this.cameraLock) {
+        this.rot = 0;
+        this.targetRot = 0;
+      }
+      this.keepCarInFrame(fCar);
     } else {
       // When no car to follow, reset to center and no rotation
       this.followCar=null;
@@ -258,7 +378,7 @@ class Camera {
       this.y=shapeCenterY;
       this.offsetX = 0;
       this.offsetY = 0;
+      this.updateSpeedTilt(deltaTimeSeconds);
     }
-    this.updateSpeedTilt(deltaTimeSeconds);
   }
 }
